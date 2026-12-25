@@ -203,7 +203,13 @@ export function readZipEntryNames(zipPath) {
       const commentLength = cd.readUInt16LE(offset + 32);
       const next = offset + 46 + nameLength + extraLength + commentLength;
       if (next > cd.length) throw new Error(`zip: truncated entry name ${i}`);
-      names.push(cd.subarray(offset + 46, offset + 46 + nameLength).toString((flags & 0x800) === 0 ? 'latin1' : 'utf8'));
+      const rawName = cd.subarray(offset + 46, offset + 46 + nameLength);
+      let entryName = rawName.toString((flags & 0x800) === 0 ? 'latin1' : 'utf8');
+      if ((flags & 0x800) === 0) {
+        const utf8Name = rawName.toString('utf8');
+        if (!utf8Name.includes('\uFFFD')) entryName = utf8Name;
+      }
+      names.push(entryName);
       offset = next;
     }
     if (offset !== cd.length) throw new Error('zip: trailing central-directory bytes');

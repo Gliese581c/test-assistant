@@ -20,7 +20,7 @@ $level = [IO.Compression.CompressionLevel]::$CompressionLevel
 $prefix = $TopDirectory + '/'
 $fileCount = 0
 try {
-  $archive = [IO.Compression.ZipFile]::Open($zipFull, [IO.Compression.ZipArchiveMode]::Create)
+  $archive = [IO.Compression.ZipFile]::Open($zipFull, [IO.Compression.ZipArchiveMode]::Create, [Text.Encoding]::UTF8)
   try {
     [void]$archive.CreateEntry($prefix, $level)
     foreach ($dir in @(Get-ChildItem -LiteralPath $source -Recurse -Force -Directory)) {
