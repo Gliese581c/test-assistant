@@ -19,20 +19,24 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $level = [IO.Compression.CompressionLevel]::$CompressionLevel
 $prefix = $TopDirectory + '/'
 $fileCount = 0
+function Add-ArchiveTree {
+  param([string]$Directory, [string]$RelativePrefix)
+  foreach ($item in @(Get-ChildItem -LiteralPath $Directory -Force)) {
+    if ($item.PSIsContainer) {
+      $childPrefix = $RelativePrefix + $item.Name + '/'
+      [void]$archive.CreateEntry($prefix + $childPrefix, $level)
+      Add-ArchiveTree -Directory $item.FullName -RelativePrefix $childPrefix
+    } else {
+      [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $item.FullName, $prefix + $RelativePrefix + $item.Name, $level)
+      $script:fileCount += 1
+    }
+  }
+}
 try {
   $archive = [IO.Compression.ZipFile]::Open($zipFull, [IO.Compression.ZipArchiveMode]::Create, [Text.Encoding]::UTF8)
   try {
     [void]$archive.CreateEntry($prefix, $level)
-    foreach ($dir in @(Get-ChildItem -LiteralPath $source -Recurse -Force -Directory)) {
-      $relative = $dir.FullName.Substring($source.Length + 1).Replace('\', '/')
-      [void]$archive.CreateEntry($prefix + $relative + '/', $level)
-    }
-    foreach ($file in @(Get-ChildItem -LiteralPath $source -Recurse -Force -File)) {
-      $relative = $file.FullName.Substring($source.Length + 1).Replace('\', '/')
-      if ([string]::IsNullOrWhiteSpace($relative)) { throw "Could not compute relative path: $($file.FullName)" }
-      [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file.FullName, $prefix + $relative, $level)
-      $fileCount += 1
-    }
+    Add-ArchiveTree -Directory $source -RelativePrefix ''
   } finally { $archive.Dispose() }
 } catch {
   if (Test-Path -LiteralPath $zipFull) { Remove-Item -LiteralPath $zipFull -Force -ErrorAction SilentlyContinue }

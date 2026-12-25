@@ -20,7 +20,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 const LOCAL_REQUEST_SCHEME = /^(?:data|blob|about):/i;
-const NAVIGATION_STATE_TIMEOUT_MS = 2000;
+const NAVIGATION_STATE_TIMEOUT_MS = 5000;
 const NAVIGATION_STATE_EXPRESSION = '({ url: String(location.href || ""), title: String(document.title || ""), readyState: String(document.readyState || "") })';
 
 function hasDomainPolicy(policy: DomainPolicy): boolean {
