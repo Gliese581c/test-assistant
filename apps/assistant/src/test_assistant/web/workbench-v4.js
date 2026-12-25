@@ -5,14 +5,9 @@
   const CARD_SCENARIO = { daily: "daily-readonly", resident: "resident-active", write: "write-isolated" };
   const CARD_SCENARIO_REV = { "daily-readonly": "daily", "resident-active": "resident", "write-isolated": "write" };
   const CARD_PREF_KEY = "trajectory-card-configs-v2";
-  const LEGACY_CARD_PREF_KEY = "trajectory-card-configs-v1";
   const RESIDENT_MIN_MS = 29 * 60 * 1000;
   const RESIDENT_MAX_MS = 31 * 60 * 1000;
   const WRITE_TYPE_ORDER = ["新增/创建/复制/添加", "修改/保存/扩展", "修订/升版", "检出/检入/取消检出", "删除/移除/解除关联"];
-  const DEFAULT_DAILY_CONCURRENCY = [3, 2, 2, 2];
-  const DEFAULT_DAILY_ACCOUNTS = 32;
-  const DEFAULT_RESIDENT_ACCOUNTS = 15;
-  const DEFAULT_RESIDENT_CONCURRENCY = 2;
   const ACCOUNT_MATCH_EXTENSIONS = [".xlsx", ".xls", ".csv", ".tsv"];
   const ACCOUNT_MATCH_MAX_BYTES = 5 * 1024 * 1024;
   const UPDATE_PHASES = ["idle", "checking", "up-to-date", "available", "downloading", "verifying", "ready", "installing", "error"];
@@ -21,7 +16,7 @@
 
   state.activeCard = state.activeCard || "daily";
   state.cardConfig = state.cardConfig || {};
-  if (!state.cardConfig.write || typeof state.cardConfig.write !== "object") state.cardConfig.write = { macroIds: [], accountSource: "random", userIds: [], count: 6, intensity: "light" };
+  if (!state.cardConfig.write || typeof state.cardConfig.write !== "object") state.cardConfig.write = emptyWriteConfig();
   state.cardConfigUi = state.cardConfigUi || {};
   Object.assign(state.cardConfigUi, { open: false, card: null, draft: null, showMacroList: false, macroSearch: "", accounts: null, accountsLoading: false, accountsError: "", accountSearch: "", macroModuleId: "", accountModuleId: "", moduleMacroSearch: "", accountPasteModuleId: "", accountPasteText: "", accountBatchBusy: false, accountBatchError: "", accountBatchResult: null, accountBatchUndo: null, accountBatchToken: 0 }, state.cardConfigUi);
   state.resident = state.resident || null;
@@ -110,11 +105,11 @@
     return state.cardConfigUi && Array.isArray(state.cardConfigUi.accounts) ? state.cardConfigUi.accounts : [];
   }
   function accountPool() {
-    return rawAccounts().filter((account) => account && typeof account.userId === "string" && account.userId.trim() && account.eligible !== false && account.simulatable !== false);
+    return rawAccounts().filter((account) => account && typeof account.userId === "string" && account.userId.trim());
   }
   function accountIdsPool() {
     const ids = [];
-    accountPool().slice().sort((a, b) => Number(b.eligible === true) - Number(a.eligible === true)).forEach((account) => { const id = account.userId.trim(); if (!ids.includes(id)) ids.push(id); });
+    accountPool().forEach((account) => { const id = account.userId.trim(); if (!ids.includes(id)) ids.push(id); });
     return ids;
   }
   function accountById(id) { return accountPool().find((account) => account.userId === id) || null; }
@@ -142,7 +137,7 @@
     const source = raw && typeof raw === "object" ? raw : {};
     let macroIds;
     if (Array.isArray(source.macroIds)) { const seen = new Set(); macroIds = []; source.macroIds.forEach((id) => { if (allowedSet.has(id) && !seen.has(id)) { seen.add(id); macroIds.push(id); } }); }
-    else macroIds = allowed.slice();
+    else macroIds = [];
     let userIds = [];
     if (Array.isArray(source.userIds)) { const seen = new Set(); source.userIds.forEach((id) => { if (typeof id === "string" && id.trim() && !seen.has(id.trim())) { seen.add(id.trim()); userIds.push(id.trim()); } }); }
     let concurrency = Number(source.concurrency);
@@ -166,54 +161,37 @@
       return Object.assign({}, m, { userIds, enabled: userIds.length > 0, concurrency });
     });
   }
-  function defaultModulesFor(card, pool) {
-    const defs = moduleDefs();
-    const accounts = Array.isArray(pool) ? pool : accountIdsPool();
-    const limits = moduleLimits();
-    const wanted = Math.min(limits.maxAccounts, card === "daily" ? DEFAULT_DAILY_ACCOUNTS : DEFAULT_RESIDENT_ACCOUNTS, accounts.length);
-    const buckets = defs.map(() => []);
-    for (let i = 0; i < wanted; i += 1) buckets[i % Math.max(1, defs.length)].push(accounts[i]);
-    return defs.map((def, index) => {
-      const userIds = buckets[index] || [];
-      let concurrency = card === "daily" ? (DEFAULT_DAILY_CONCURRENCY[index] ?? 2) : DEFAULT_RESIDENT_CONCURRENCY;
-      concurrency = userIds.length ? Math.max(1, Math.min(concurrency, userIds.length)) : 1;
-      return { moduleId: def.id, enabled: userIds.length > 0, macroIds: moduleMacroIds(def, card), userIds, concurrency };
-    });
-  }
-  function defaultWriteConfig() {
-    return { macroIds: writeMacros().map((m) => m.id), accountSource: "random", userIds: [], count: Math.min(6, Math.max(1, eligibleCount() || 6)), intensity: "light" };
+  function emptyWriteConfig() {
+    return { macroIds: [], accountSource: "random", userIds: [], count: 0, intensity: "light" };
   }
   function normalizeWriteConfig(raw) {
-    const base = defaultWriteConfig();
+    const base = emptyWriteConfig();
     if (!raw || typeof raw !== "object") return base;
     const allowedIds = new Set(writeMacros().map((m) => m.id));
-    let macroIds = Array.isArray(raw.macroIds) ? raw.macroIds.filter((id) => allowedIds.has(id)) : base.macroIds;
-    if (!macroIds.length) macroIds = base.macroIds.slice();
+    const macroIds = Array.isArray(raw.macroIds) ? raw.macroIds.filter((id) => allowedIds.has(id)) : [];
     const sources = ["random", "specified"];
     const accountSource = sources.includes(raw.accountSource) ? raw.accountSource : "random";
     const seen = new Set(); const userIds = [];
     if (Array.isArray(raw.userIds)) raw.userIds.forEach((id) => { if (typeof id === "string" && id.trim() && !seen.has(id.trim())) { seen.add(id.trim()); userIds.push(id.trim()); } });
     let count = Number(raw.count);
     const max = maxAccountsFor("write");
-    if (!Number.isInteger(count) || count < 1) count = base.count;
-    count = Math.min(max, Math.max(1, count));
+    if (!Number.isInteger(count) || count < 0) count = 0;
+    count = Math.min(max, Math.max(0, count));
     const intensity = ["light", "standard", "peak"].includes(raw.intensity) ? raw.intensity : "light";
-    return { macroIds, accountSource: accountSource === "specified" && !userIds.length ? "random" : accountSource, userIds: userIds.slice(0, max), count, intensity };
+    return { macroIds, accountSource, userIds: userIds.slice(0, max), count, intensity };
   }
   function maxAccountsFor(card) {
-    if (card === "write") return Math.max(1, eligibleCount());
+    if (card === "write") return Math.max(0, eligibleCount());
     return moduleLimits().maxAccounts;
   }
   function maxConcurrencyFor() { return moduleLimits().maxConcurrencyTotal; }
   function eligibleAccountCount() { return Math.max(0, eligibleCount()); }
 
-  // ---- Preferences / migration ------------------------------------------
+  // ---- Preferences / empty state -----------------------------------------
   function readCardPrefs() {
     try {
       const raw2 = window.localStorage.getItem(CARD_PREF_KEY);
       if (raw2) { const parsed = JSON.parse(raw2); if (parsed && typeof parsed === "object") return { version: 2, data: parsed }; }
-      const raw1 = window.localStorage.getItem(LEGACY_CARD_PREF_KEY);
-      if (raw1) { const parsed = JSON.parse(raw1); if (parsed && typeof parsed === "object") return { version: 1, data: parsed }; }
     } catch (error) { return null; }
     return null;
   }
@@ -226,31 +204,9 @@
       window.localStorage.setItem(CARD_PREF_KEY, JSON.stringify({ version: 2, activeCard: state.activeCard, cards }));
     } catch (error) { /* storage unavailable */ }
   }
-  function legacyModuleMacros(oldMacroIds, def, card) {
-    const allowed = moduleMacroIds(def, card);
-    if (!Array.isArray(oldMacroIds)) return allowed.slice();
-    const wanted = new Set(oldMacroIds);
-    const filtered = allowed.filter((id) => wanted.has(id));
-    return filtered.length ? filtered : allowed.slice();
-  }
-  function buildMigratedModules(card, legacy, pool) {
-    const defs = moduleDefs();
-    const legacyCfg = legacy && typeof legacy === "object" ? legacy : {};
-    let userIds = [];
-    if (legacyCfg.accountSource === "specified" && Array.isArray(legacyCfg.userIds)) userIds = legacyCfg.userIds.filter((id) => typeof id === "string" && id.trim()).map((id) => id.trim());
-    else if (legacyCfg.accountSource !== "daily-sample") { const wanted = Math.min(64, Math.max(1, Number.isInteger(Number(legacyCfg.count)) ? Number(legacyCfg.count) : (card === "resident" ? DEFAULT_RESIDENT_ACCOUNTS : DEFAULT_DAILY_ACCOUNTS))); userIds = pool.slice(0, wanted); }
-    userIds = Array.from(new Set(userIds));
-    if (pool.length) { const allowed = new Set(pool); userIds = userIds.filter((id) => allowed.has(id)); }
-    userIds = userIds.slice(0, moduleLimits().maxAccounts);
-    const buckets = defs.map(() => []);
-    userIds.forEach((id, index) => { buckets[index % Math.max(1, defs.length)].push(id); });
-    return defs.map((def, index) => {
-      const ids = buckets[index] || [];
-      let concurrency = card === "daily" ? (DEFAULT_DAILY_CONCURRENCY[index] ?? 2) : DEFAULT_RESIDENT_CONCURRENCY;
-      concurrency = ids.length ? Math.max(1, Math.min(concurrency, ids.length)) : 1;
-      return { moduleId: def.id, enabled: ids.length > 0, macroIds: legacyModuleMacros(legacyCfg.macroIds, def, card), userIds: ids, concurrency };
-    });
-  }
+  function blankModules(card) { return normalizeModules([], card); }
+  function blankDailyConfig() { return { modules: blankModules("daily"), intensity: "standard" }; }
+  function blankResidentConfig() { return { accountSource: "custom", dailyRunId: "", modules: blankModules("resident") }; }
   function ensureCardConfigs() {
     if (!state.catalog) return;
     const saved = readCardPrefs();
@@ -259,33 +215,23 @@
     if (saved && saved.version === 2) {
       const cards = saved.data.cards && typeof saved.data.cards === "object" ? saved.data.cards : {};
       const dailyRaw = cards.daily && typeof cards.daily === "object" ? cards.daily : {};
-      let dailyModules = Array.isArray(dailyRaw.modules) ? normalizeModules(dailyRaw.modules, "daily") : defaultModulesFor("daily", pool);
-      if (pool.length && countModuleAccounts(dailyModules) === 0) dailyModules = defaultModulesFor("daily", pool);
+      let dailyModules = normalizeModules(Array.isArray(dailyRaw.modules) ? dailyRaw.modules : [], "daily");
       if (poolLoaded) dailyModules = sanitizeModuleAccounts(dailyModules, pool);
       state.cardConfig.daily = { modules: dailyModules, intensity: ["light", "standard", "peak"].includes(dailyRaw.intensity) ? dailyRaw.intensity : "standard" };
       const residentRaw = cards.resident && typeof cards.resident === "object" ? cards.resident : {};
       const source = residentRaw.accountSource === "daily-sample" ? "daily-sample" : "custom";
-      let residentModules = Array.isArray(residentRaw.modules) ? normalizeModules(residentRaw.modules, "resident") : defaultModulesFor("resident", pool);
-      if (source === "custom" && pool.length && countModuleAccounts(residentModules) === 0) residentModules = defaultModulesFor("resident", pool);
+      let residentModules = normalizeModules(Array.isArray(residentRaw.modules) ? residentRaw.modules : [], "resident");
       if (poolLoaded) residentModules = sanitizeModuleAccounts(residentModules, pool);
       state.cardConfig.resident = { accountSource: source, dailyRunId: typeof residentRaw.dailyRunId === "string" ? residentRaw.dailyRunId : "", modules: residentModules };
       state.cardConfig.write = normalizeWriteConfig(cards.write);
       state.activeCard = CARD_KEYS.includes(saved.data.activeCard) ? saved.data.activeCard : (state.scenarioId === "write-isolated" ? "write" : "daily");
-    } else if (saved && saved.version === 1) {
-      const cards = saved.data.cards && typeof saved.data.cards === "object" ? saved.data.cards : {};
-      const oldDaily = cards.daily && typeof cards.daily === "object" ? cards.daily : null;
-      const oldResident = cards.resident && typeof cards.resident === "object" ? cards.resident : null;
-      state.cardConfig.daily = { modules: buildMigratedModules("daily", oldDaily || {}, pool), intensity: ["light", "standard", "peak"].includes(oldDaily && oldDaily.intensity) ? oldDaily.intensity : "standard" };
-      state.cardConfig.resident = { accountSource: oldResident && oldResident.accountSource === "daily-sample" ? "daily-sample" : "custom", dailyRunId: oldResident && typeof oldResident.dailyRunId === "string" ? oldResident.dailyRunId : "", modules: buildMigratedModules("resident", oldResident || {}, pool) };
-      state.cardConfig.write = normalizeWriteConfig(cards.write);
-      state.activeCard = CARD_KEYS.includes(saved.data.activeCard) ? saved.data.activeCard : (state.scenarioId === "write-isolated" ? "write" : "daily");
     } else {
-      state.cardConfig.daily = { modules: defaultModulesFor("daily", pool), intensity: "standard" };
-      state.cardConfig.resident = { accountSource: "custom", dailyRunId: "", modules: defaultModulesFor("resident", pool) };
-      state.cardConfig.write = defaultWriteConfig();
+      state.cardConfig.daily = blankDailyConfig();
+      state.cardConfig.resident = blankResidentConfig();
+      state.cardConfig.write = emptyWriteConfig();
       state.activeCard = state.scenarioId === "write-isolated" ? "write" : "daily";
     }
-    if (!state.cardConfig.write) state.cardConfig.write = defaultWriteConfig();
+    if (!state.cardConfig.write) state.cardConfig.write = emptyWriteConfig();
     if (!state.cardConfigLoaded) { state.cardConfigLoaded = true; saveCardPrefs(); }
     syncActiveCardState();
   }
@@ -295,10 +241,9 @@
     let changed = false;
     ["daily", "resident"].forEach((card) => {
       const cfg = state.cardConfig[card]; if (!cfg || !Array.isArray(cfg.modules)) return;
-      let modules = sanitizeModuleAccounts(normalizeModules(cfg.modules, card), pool);
-      if (card === "daily" && pool.length && countModuleAccounts(modules) === 0) modules = defaultModulesFor("daily", pool);
-      if (card === "resident" && cfg.accountSource === "custom" && pool.length && countModuleAccounts(modules) === 0) modules = defaultModulesFor("resident", pool);
-      cfg.modules = modules; changed = true;
+      const before = JSON.stringify(cfg.modules);
+      const modules = sanitizeModuleAccounts(normalizeModules(cfg.modules, card), pool);
+      if (JSON.stringify(modules) !== before) { cfg.modules = modules; changed = true; }
     });
     if (changed) { syncActiveCardState(); saveCardPrefs(); }
   }
@@ -405,11 +350,12 @@
   function writeCfgProblem(draft) {
     const allowedIds = new Set(writeMacros().map((m) => m.id));
     const selected = (draft.macroIds || []).filter((id) => allowedIds.has(id));
-    if (!selected.length) return "至少选择 1 个业务宏";
+    if (!selected.length) return "尚未配置：请至少选择 1 个写入宏";
     const eligible = eligibleCount();
+    if (eligible <= 0) return "没有已授权账号，请先导入账号";
     if (draft.accountSource === "specified") {
       if (!draft.userIds || !draft.userIds.length) return "至少指定 1 个账号";
-      if (draft.userIds.length > eligible) return "指定账号不能超过可模拟账号数 " + eligible;
+      if (draft.userIds.length > eligible) return "指定账号不能超过授权账号数 " + eligible;
     } else if (!Number.isInteger(draft.count) || draft.count < 1 || draft.count > eligible) return "模拟用户数必须在 1–" + eligible + " 之间";
     return "";
   }
@@ -418,12 +364,12 @@
     if (card === "write") return writeCfgProblem(draft);
     if (card !== "daily" && card !== "resident") return "";
     const defs = moduleDefs();
-    if (!defs.length) return "服务端尚未提供许可模块配置（catalog.modules）";
+    if (!defs.length) return "服务端尚未提供功能模块配置（catalog.modules）";
     const limits = moduleLimits();
     if (card === "daily") {
       const entries = orderedDraftEntries(draft);
       const active = entries.filter((x) => x.entry.enabled || (Array.isArray(x.entry.userIds) && x.entry.userIds.length > 0));
-      if (!active.length) return "请至少为 1 个模块设置账号人数";
+      if (!active.length) return "尚未配置：请至少为 1 个模块选择账号与宏";
       const duplicate = firstDuplicateUser(entries);
       if (duplicate) return "同一账号只能属于一个模块：" + duplicate;
       for (const { def, entry } of active) {
@@ -468,7 +414,7 @@
     }
     const entries = orderedDraftEntries(draft);
     const active = entries.filter((x) => x.entry.enabled || (Array.isArray(x.entry.userIds) && x.entry.userIds.length > 0));
-    if (!active.length) return "请至少为 1 个模块设置常驻账号人数";
+    if (!active.length) return "尚未配置：请至少为 1 个模块选择账号与宏";
     const duplicate = firstDuplicateUser(entries);
     if (duplicate) return "同一账号只能属于一个模块：" + duplicate;
     for (const { def, entry } of active) {
@@ -539,7 +485,7 @@
     const cfg = state.cardConfig[card];
     if (cfg.accountSource === "specified") return;
     const max = maxAccountsFor(card);
-    const next = Math.min(max, Math.max(1, Number(cfg.count || 0) + delta));
+    const next = Math.min(max, Math.max(0, Number(cfg.count || 0) + delta));
     if (next === cfg.count) return;
     cfg.count = next;
     syncActiveCardState();
@@ -566,7 +512,8 @@
 
   window.renderHeader = function renderHeaderV4() {
     const catalog = state.catalog;
-    const target = (catalog && catalog.limits && catalog.limits.targetUrl) || "";
+    const rawTarget = (catalog && catalog.limits && catalog.limits.targetUrl) || "";
+    const target = /example\.invalid/i.test(rawTarget) ? "" : rawTarget;
     const snap = state.snapshot;
     const page = state.page || "workbench";
     let statusLabel = "服务正常", statusKind = "green";
@@ -584,8 +531,8 @@
     } else if (page === "workbench" && state.view === "advanced") { statusLabel = "高级设置"; statusKind = "neutral"; }
     const targetHref = /^https?:\/\//i.test(target) ? target : "";
     const targetChip = targetHref
-      ? '<a class="hdr-chip target" href="' + esc(targetHref) + '" target="_blank" rel="noopener noreferrer" title="在新窗口打开目标系统" aria-label="在新窗口打开目标系统：' + esc(target) + '">'
-      : '<span class="hdr-chip target">';
+      ? '<a class="hdr-chip target" href="' + esc(targetHref) + '" target="_blank" rel="noopener noreferrer" title="在新窗口打开目标系统" aria-label="在新窗口打开目标系统：' + esc(target) + '">' + dot("blue") + '<span>目标：' + esc(target) + '</span><span class="arrow">↗</span></a>'
+      : '<span class="hdr-chip target">' + dot("gray") + '<span>目标地址未配置</span></span>';
     const writeMode = isWriteContext();
     const guard = writeMode
       ? '<span class="hdr-chip guard guard-write">' + dot("amber") + '<span>隔离写入 · 仅合成对象</span></span>'
@@ -600,7 +547,7 @@
         '</nav>' +
       '</div>' +
       '<div class="header-chips">' +
-        targetChip + dot("blue") + '<span>目标：' + esc(target) + '</span><span class="arrow">↗</span>' + (targetHref ? '</a>' : '</span>') +
+        targetChip +
         guard +
         renderUpdateHeaderChip() +
         '<span class="hdr-chip status ' + statusKind + '">' + dot(statusKind === "amber" ? "amber" : statusKind === "green" ? "green" : "gray") + '<span>' + esc(statusLabel) + '</span></span>' +
@@ -610,17 +557,10 @@
 
   window.renderSidebar = function renderSidebarV4() {
     const catalog = state.catalog;
-    const profiles = (catalog && catalog.profiles) || { layers: [], totalAccounts: 0, eligibleCount: 0, matchedAccounts: 0 };
+    const profiles = (catalog && catalog.profiles) || { layers: [], totalAccounts: 0 };
     const total = Number(profiles.totalAccounts || 0);
-    const layers = profiles.layers || [];
-    const noLog = (layers.find((item) => item.id === "无日志（不纳入）") || {}).count || 0;
-    const rows = layers.map((layer, index) => {
-      const width = total > 0 ? Math.max(2, Math.round(Number(layer.count || 0) / total * 100)) : 0;
-      return '<div class="profile-row"><div class="profile-line">' + dot("dot-" + Math.min(index, 5)) +
-        '<span class="profile-label">' + esc(layer.label) + '</span><span class="profile-count mono">' + fmtCount(layer.count) + '</span></div>' +
-        '<div class="profile-track"><div class="profile-fill" style="width:' + width + '%;background:' + LAYER_COLORS[Math.min(index, 5)] + '"></div></div></div>';
-    }).join("");
-    const errorNote = profiles.sourceError ? '<div class="sidebar-warning">' + esc(profiles.sourceError) + '</div>' : "";
+    const layers = Array.isArray(profiles.layers) ? profiles.layers : [];
+    const layerTags = layers.map((layer) => '<div class="profile-layer-item">' + dot("blue") + '<span>' + esc(layer.label) + '</span></div>').join("");
     const writeMode = isWriteContext();
     const residentRun = state.view === "resident" && state.resident && state.resident.run ? state.resident.run : null;
     let auth;
@@ -669,17 +609,16 @@
       '<div class="sidebar-top">' +
         '<div class="sidebar-head"><span>模拟范围</span><button type="button" class="sidebar-link link-button" data-action="open-accounts">管理账号</button></div>' +
         '<div class="scope-block"><div class="scope-total"><span class="scope-num">' + fmtCount(total) + '</span><span class="scope-unit">个已授权账号</span></div>' +
-          '<div class="scope-note">可模拟 ' + fmtCount(profiles.eligibleCount) + ' 人 · 无日志 ' + fmtCount(noLog) + ' 人</div>' +
-          '<div class="scope-note soft">已匹配 ' + fmtCount(profiles.matchedAccounts) + ' 人 · 默认只抽小样本</div></div>' +
+          '<div class="scope-note">全部可用于配置</div></div>' +
         '<div class="divider"></div>' +
-        '<div class="section-label">画像分布 · 初始分配依据</div>' +
-        '<div class="profile-list">' + rows + '</div>' + errorNote +
+        '<div class="section-label">画像 · 运行时随机</div>' +
+        '<div class="scope-note soft">开始只读模拟时，对本次参与的账号随机分配画像；一次运行内固定。</div>' +
+        '<div class="profile-layer-tags" aria-label="随机画像类型">' + layerTags + '</div>' +
         '<div class="divider"></div>' + auth +
       '</div>' +
-      '<div class="sidebar-foot">' + foot + '</div>' +
+      '<div class="sidebar-foot"><div class="sidebar-profile-foot"><div class="tiny strong">运行前不预设画像</div><div class="scope-note soft">账号不会因画像被排除；随机结果不写回账号清单。</div></div><div class="divider"></div>' + foot + '</div>' +
     '</aside>';
   };
-
   function moduleBreakdownHtml(card, totals) {
     const defs = moduleDefs();
     if (!defs.length) return "";
@@ -709,46 +648,52 @@
     if (card === "daily") {
       const totals = moduleTotals(cfg, "daily");
       const limits = moduleLimits();
+      const unconfigured = totals.accounts === 0;
       title = "日常只读活跃"; topClass = "scn-daily";
       tag = '<span class="scn-tag">推荐</span>';
-      profilesText = "按许可模块 · 只读";
+      profilesText = "按功能模块 · 只读";
       desc = "按功能模块分配宏与账号；同模块同时最多 N 个账号运行，账号可多于 N，其余排队等待。";
-      mFull = totals.moduleCount ? totals.moduleCount + " 个模块 · " + totals.macroCount + " 个只读宏" : (moduleDefs().length ? "尚未配置模块" : "服务端未提供模块配置");
-      mCompact = totals.moduleCount ? totals.moduleCount + " 个 · " + totals.macroCount + " 宏" : "未配置";
-      aFull = totals.accounts ? totals.accounts + " 人 · 并发合计 " + totals.concurrency : "尚未设置账号人数";
-      aCompact = totals.accounts ? totals.accounts + " 人 · 并发 " + totals.concurrency : "未设置账号人数";
-      stats = statItem("许可模块", totals.moduleCount + " 个") + statLink("账号人数", totals.accounts + " 人", "daily", "调整日常只读活跃账号人数（当前 " + totals.accounts + " 人）") + statLink("模块并发合计", totals.concurrency + " / " + limits.maxConcurrencyTotal, "daily", "调整日常只读活跃模块并发（当前 " + totals.concurrency + " / " + limits.maxConcurrencyTotal + "）");
-      lowerExtra = sparkBarsV4("daily");
+      mFull = totals.moduleCount ? totals.moduleCount + " 个模块 · " + totals.macroCount + " 个只读宏" : (!moduleDefs().length ? "服务端未提供模块配置" : "未选择");
+      mCompact = totals.moduleCount ? totals.moduleCount + " 个 · " + totals.macroCount + " 宏" : "未选择";
+      aFull = unconfigured ? "未选择" : totals.accounts + " 人 · 并发合计 " + totals.concurrency;
+      aCompact = unconfigured ? "未选择" : totals.accounts + " 人 · 并发 " + totals.concurrency;
+      stats = statItem("功能模块", unconfigured ? "—" : totals.moduleCount + " 个") + statLink("账号人数", unconfigured ? "—" : totals.accounts + " 人", "daily", "调整日常只读活跃账号人数（当前 " + totals.accounts + " 人）") + statLink("模块并发合计", unconfigured ? "—" : totals.concurrency + " / " + limits.maxConcurrencyTotal, "daily", "调整日常只读活跃模块并发（当前 " + totals.concurrency + " / " + limits.maxConcurrencyTotal + "）");
+      lowerExtra = unconfigured ? "" : sparkBarsV4("daily");
       disabled = !(scenario && scenario.ready && eligible > 0 && moduleDefs().length);
       settingsDisabled = !moduleDefs().length;
     } else if (card === "resident") {
       const totals = moduleTotals(cfg, "resident");
       const limits = moduleLimits();
+      const unconfigured = totals.accounts === 0;
       title = "常驻活跃"; topClass = "scn-resident";
       tag = chip("常驻", "green");
       profilesText = "29–31 分钟 · 只读";
       desc = "每个账号保持在线，每 29–31 分钟在所属模块内随机做 1 个只读宏；模块同时最多 N 个在跑，其余在线等待。";
-      mFull = totals.moduleCount ? totals.moduleCount + " 个模块 · " + totals.macroCount + " 个已校准" : (moduleDefs().length ? "尚未配置模块" : "服务端未提供模块配置");
-      mCompact = totals.moduleCount ? totals.moduleCount + " 个 · " + totals.macroCount + " 已校准" : "未配置";
-      if (cfg && cfg.accountSource === "daily-sample") { aFull = "沿用日常样本 · " + totals.accounts + " 人"; aCompact = "沿用日常 · " + totals.accounts + " 人"; }
+      mFull = totals.moduleCount ? totals.moduleCount + " 个模块 · " + totals.macroCount + " 个已校准" : "未选择";
+      mCompact = totals.moduleCount ? totals.moduleCount + " 个 · " + totals.macroCount + " 已校准" : "未选择";
+      if (unconfigured) { aFull = "未选择"; aCompact = "未选择"; }
+      else if (cfg && cfg.accountSource === "daily-sample") { aFull = "沿用日常样本 · " + totals.accounts + " 人"; aCompact = "沿用日常 · " + totals.accounts + " 人"; }
       else { aFull = "自定义分配 · " + totals.accounts + " 人"; aCompact = "自定义 · " + totals.accounts + " 人"; }
-      stats = statItem("许可模块", totals.moduleCount + " 个") + statLink("在线账号", totals.accounts + " 人", "resident", "调整常驻活跃在线账号（当前 " + totals.accounts + " 人）") + statLink("模块并发合计", totals.concurrency + " / " + limits.maxConcurrencyTotal, "resident", "调整常驻活跃模块并发（当前 " + totals.concurrency + " / " + limits.maxConcurrencyTotal + "）");
-      lowerExtra = sparkBarsV4("resident");
+      stats = statItem("功能模块", unconfigured ? "—" : totals.moduleCount + " 个") + statLink("在线账号", unconfigured ? "—" : totals.accounts + " 人", "resident", "调整常驻活跃在线账号（当前 " + totals.accounts + " 人）") + statLink("模块并发合计", unconfigured ? "—" : totals.concurrency + " / " + limits.maxConcurrencyTotal, "resident", "调整常驻活跃模块并发（当前 " + totals.concurrency + " / " + limits.maxConcurrencyTotal + "）");
+      lowerExtra = unconfigured ? "" : sparkBarsV4("resident");
       disabled = eligible <= 0 || !moduleDefs().length;
       settingsDisabled = !moduleDefs().length;
     } else {
       const allowedIds = new Set(writeMacros().map((m) => m.id));
       const macroCount = (cfg.macroIds || []).filter((id) => allowedIds.has(id)).length;
+      const accountCount = cfg.accountSource === "specified" ? cfg.userIds.length : Number(cfg.count || 0);
+      const unconfigured = macroCount === 0 && accountCount === 0;
       title = "隔离写入实验"; topClass = "scn-write";
       tag = chip("写入", "amber");
       profilesText = "仅本机合成对象";
       desc = "仅在本机 /write-lab 合成对象执行新增、修改、检出检入、删除演练并回读；不连接真实目标系统，不产生真实下游副作用。";
-      mFull = macroCount + " 个隔离写入宏 · 5 类写入"; mCompact = macroCount + " 个 · 写入";
-      if (cfg.accountSource === "specified") { aFull = "指定账号 · " + cfg.userIds.length + " 人"; aCompact = "指定 · " + cfg.userIds.length + " 人"; }
-      else { aFull = "分层随机 · " + cfg.count + " 人"; aCompact = "随机 · " + cfg.count + " 人"; }
-      stats = statItem("可用宏", macroCount + " 个") + statItem("默认人数", (cfg.accountSource === "specified" ? cfg.userIds.length : cfg.count) + " 人") + statItem("写入范围", "合成对象");
-      lowerExtra = sparkBarsV4("write");
-      disabled = !(scenario && scenario.ready);
+      mFull = macroCount ? macroCount + " 个隔离写入宏 · 5 类写入" : "未选择"; mCompact = macroCount ? macroCount + " 个 · 写入" : "未选择";
+      if (unconfigured) { aFull = "未选择"; aCompact = "未选择"; }
+      else if (cfg.accountSource === "specified") { aFull = "指定账号 · " + accountCount + " 人"; aCompact = "指定 · " + accountCount + " 人"; }
+      else { aFull = "随机抽取 · " + accountCount + " 人"; aCompact = "随机 · " + accountCount + " 人"; }
+      stats = statItem("可用宏", macroCount ? macroCount + " 个" : "—") + statItem("账号人数", accountCount ? accountCount + " 人" : "—") + statItem("写入范围", "合成对象");
+      lowerExtra = unconfigured ? "" : sparkBarsV4("write");
+      disabled = !scenario || !scenario.ready || eligible <= 0;
       settingsDisabled = disabled;
     }
     const mark = '<span class="scn-select-mark" aria-hidden="true">' + (selected ? "✓" : "") + '</span>';
@@ -762,7 +707,6 @@
       '<div class="scn-lower">' + lowerExtra + '<div class="scn-stats">' + stats + '</div></div>' +
     '</div>';
   }
-
   function sparkBarsV4(card) {
     const patterns = {
       daily: [8,12,16,12,20,17,25,18,22,29,23,18,26,21,16,24,19,13,21,16,22,18,14,20,17,12,16,20,15,24,19,14,22,18,12,16,21,15,20,17],
@@ -777,22 +721,30 @@
     const card = state.activeCard;
     const sample = latestDailySample();
     let note, sub;
+    let heading = "选一个场景，点开始。";
     const eyebrowColor = card === "write" ? "amber" : "blue";
     const eyebrowLabel = card === "write" ? "轨迹模拟 · 隔离写入" : "轨迹模拟 · 只读场景";
-    if (card === "write") {
+    const dailyCfg = state.cardConfig.daily;
+    const residentCfg = state.cardConfig.resident;
+    const writeCfg = state.cardConfig.write;
+    const noCards = moduleTotals(dailyCfg, "daily").accounts === 0 && moduleTotals(residentCfg, "resident").accounts === 0 && !((writeCfg.macroIds || []).length || Number(writeCfg.count || 0) || (writeCfg.userIds || []).length);
+    if (noCards && !sample) {
+      heading = "尚未配置，先设置。";
+      note = '<div class="scn-note"><div class="scn-note-title">当前状态</div><div class="scn-note-main">尚未配置任何卡片</div><div class="scn-note-sub">配置仅在点击「应用配置」后生效</div></div>';
+      sub = "一次性日常模拟、常驻活跃，或在本机合成对象上演练隔离写入；按功能模块配置宏、账号与并发。";
+    } else if (card === "write") {
       const scenario = getScenario("write-isolated");
       note = '<div class="scn-note write-note"><div class="scn-note-title">隔离写入实验</div><div class="scn-note-main">仅本机 /write-lab 合成对象</div><div class="scn-note-sub">' + (scenario && scenario.ready ? "不连接真实目标系统 · 需运行前确认" : esc((scenario && scenario.unavailableReason) || "隔离写入实验室未就绪")) + '</div></div>';
       sub = "前两张卡片与之前一致；第三张只在本机合成对象上演练写入，不连接真实业务系统。";
     } else if (sample) {
       note = '<div class="scn-note"><div class="scn-note-title">最近日常样本</div><div class="scn-note-main">' + fmtCount(sample.userCount) + ' 人 · ' + esc(statusText(sample.status)) + ' · ' + esc(formatWhen(sample.finishedAt || sample.createdAt)) + '</div><button type="button" class="scn-note-link" data-action="rc-use-daily-sample">用这批账号开启常驻 →</button></div>';
-      sub = "一次性日常模拟、常驻活跃，或在本机合成对象上演练隔离写入；日常与常驻按功能模块配置宏、账号与并发。";
+      sub = "一次性日常模拟、常驻活跃，或在本机合成对象上演练隔离写入；按功能模块配置宏、账号与并发。";
     } else {
-      note = '<div class="scn-note"><div class="scn-note-title">首次使用 · 3 步即可启动</div><div class="scn-note-main">选场景 → 配置模块 → 开始</div><div class="scn-note-sub">写入实验需运行前确认。</div></div>';
-      sub = "一次性日常模拟、常驻活跃，或在本机合成对象上演练隔离写入；日常与常驻按功能模块配置宏、账号与并发。";
+      note = '<div class="scn-note"><div class="scn-note-title">尚未配置</div><div class="scn-note-main">进入卡片“设置”选择账号与宏</div><div class="scn-note-sub">画像在开始只读模拟时随机分配。</div></div>';
+      sub = "一次性日常模拟、常驻活跃，或在本机合成对象上演练隔离写入；按功能模块配置宏、账号与并发。";
     }
-    return '<div class="intro-row workbench-intro"><div class="intro-copy"><div class="eyebrow ' + eyebrowColor + '">' + dot(eyebrowColor) + '<span>' + eyebrowLabel + '</span></div><h1>选一个场景，点开始。</h1><p class="intro-sub">' + esc(sub) + '</p></div>' + note + '</div>';
+    return '<div class="intro-row workbench-intro"><div class="intro-copy"><div class="eyebrow ' + eyebrowColor + '">' + dot(eyebrowColor) + '<span>' + eyebrowLabel + '</span></div><h1>' + esc(heading) + '</h1><p class="intro-sub">' + esc(sub) + '</p></div>' + note + '</div>';
   }
-
   function renderControlStripV4() {
     const card = state.activeCard;
     const cfg = state.cardConfig[card];
@@ -806,11 +758,11 @@
       const countValue = cfgW.accountSource === "specified" ? cfgW.userIds.length : cfgW.count;
       const countBlock = cfgW.accountSource === "specified"
         ? '<div class="count-group"><div class="strip-title-row"><label class="strip-title">模拟用户数</label>' + chip("指定账号", "blue") + '</div><div class="count-row"><span class="specified-count">已指定 ' + fmtCount(countValue) + ' 人</span><button type="button" class="link-btn" data-action="rc-open-config" data-value="write">修改指定账号 ›</button></div><div class="tiny soft muted">仅在本机 /write-lab 合成对象执行</div></div>'
-        : '<div class="count-group"><div class="strip-title-row"><label class="strip-title" for="card-count-input">模拟用户数</label>' + chip("分层抽样", "blue") + '</div><div class="count-row"><button type="button" class="step-btn" data-action="rc-count-dec" aria-label="减少模拟用户数">−</button><label class="count-box"><input id="card-count-input" type="number" inputmode="numeric" min="1" max="' + eligible + '" step="1" value="' + esc(String(cfgW.count)) + '" data-card-count-input="write" aria-label="模拟用户数（人）"><span>人</span></label><button type="button" class="step-btn" data-action="rc-count-inc" aria-label="增加模拟用户数">+</button><span class="count-max">/ ' + fmtCount(eligible) + ' 可模拟</span></div><div class="tiny soft muted">默认 6 人 · 小规模验证写入与回读</div></div>';
+        : '<div class="count-group"><div class="strip-title-row"><label class="strip-title" for="card-count-input">模拟用户数</label>' + chip("随机抽取", "blue") + '</div><div class="count-row"><button type="button" class="step-btn" data-action="rc-count-dec" aria-label="减少模拟用户数">−</button><label class="count-box"><input id="card-count-input" type="number" inputmode="numeric" min="0" max="' + eligible + '" step="1" value="' + esc(String(cfgW.count)) + '" data-card-count-input="write" aria-label="模拟用户数（人）"><span>人</span></label><button type="button" class="step-btn" data-action="rc-count-inc" aria-label="增加模拟用户数">+</button><span class="count-max">/ ' + fmtCount(eligible) + ' 个授权账号</span></div><div class="tiny soft muted">设置本轮用于隔离写入的账号数。</div></div>';
       return '<div class="control-strip write-control-strip">' + countBlock +
         '<div class="control-divider"></div>' +
         '<div class="intensity-group"><div class="strip-title">强度 / 节律</div><div class="segmented" role="group" aria-label="强度档">' + intensityButtons + '</div></div>' +
-        '<div class="control-info"><div class="control-title amber-text">' + esc("隔离写入边界") + '</div><div class="tiny soft">仅在本机 /write-lab 合成对象执行；不连接真实目标系统；写入宏不自动重试、不自动 LLM 自愈。</div><div class="tiny soft">默认 6 人、轻量；写入不自动重试；运行前必须确认。</div></div>' +
+        '<div class="control-info"><div class="control-title amber-text">' + esc("隔离写入边界") + '</div><div class="tiny soft">仅在本机 /write-lab 合成对象执行；不连接真实目标系统；写入宏不自动重试、不自动 LLM 自愈。</div><div class="tiny soft">写入不自动重试；运行前必须确认。</div></div>' +
         '<button type="button" class="secondary-btn small-btn" data-action="rc-open-config" data-value="write">高级设置 ›</button>' +
       '</div>';
     }
@@ -819,17 +771,19 @@
       const preset = getIntensity(cfg.intensity) || state.catalog.intensities[0];
       const intensityButtons = (state.catalog.intensities || []).map((item) =>
         '<button type="button" class="seg-btn' + (item.id === cfg.intensity ? ' selected' : '') + '" data-action="rc-set-intensity" data-value="' + esc(item.id) + '" aria-pressed="' + (item.id === cfg.intensity ? "true" : "false") + '">' + esc(item.label) + '</button>').join("");
-      const left = '<div class="count-group module-strip-summary"><div class="strip-title-row"><span class="strip-title">模块与并发</span>' + chip(totals.moduleCount + " 个许可模块", "blue") + '</div><button type="button" class="module-strip-main module-strip-link" data-action="rc-open-config" data-value="daily" aria-label="调整日常只读活跃账号人数与模块并发（当前 ' + fmtCount(totals.accounts) + ' 人，并发合计 ' + totals.concurrency + ' / ' + maxConcurrencyFor() + '）">' + fmtCount(totals.accounts) + ' 人 · 并发合计 ' + totals.concurrency + ' / ' + maxConcurrencyFor() + '<span class="module-strip-edit">调整 ›</span></button><div class="tiny soft muted">同模块同时最多 N 个在跑，账号可多于 N，其余排队。</div></div>';
+      const configured = totals.accounts > 0;
+      const left = '<div class="count-group module-strip-summary"><div class="strip-title-row"><span class="strip-title">模块与并发</span>' + chip(configured ? totals.moduleCount + " 个功能模块" : "未配置", configured ? "blue" : "neutral") + '</div><button type="button" class="module-strip-main module-strip-link" data-action="rc-open-config" data-value="daily" aria-label="调整日常只读活跃账号人数与模块并发（当前 ' + fmtCount(totals.accounts) + ' 人，并发合计 ' + totals.concurrency + ' / ' + maxConcurrencyFor() + '）">' + (configured ? fmtCount(totals.accounts) + ' 人 · 并发合计 ' + totals.concurrency + ' / ' + maxConcurrencyFor() : "尚未选择模块、宏与账号") + '<span class="module-strip-edit">调整 ›</span></button><div class="tiny soft muted">同模块同时最多 N 个账号运行。</div></div>';
       return '<div class="control-strip">' + left +
         '<div class="control-divider"></div>' +
         '<div class="intensity-group"><div class="strip-title">强度 / 节律</div><div class="segmented" role="group" aria-label="强度档">' + intensityButtons + '</div><div class="tiny soft muted">' + esc(preset.label + " · " + preset.stepsPerUser + " 步") + '</div></div>' +
-        '<div class="control-info"><div class="control-title">' + esc(preset.label + " · 日常查询节律") + '</div><div class="tiny soft">各模块 N 只限制本模块同时执行宏的账号数，合计上限 ' + maxConcurrencyFor() + '；批量仍按日常节律抽取已选宏。</div></div>' +
+        '<div class="control-info"><div class="control-title">' + esc(preset.label + " · 日常查询节律") + '</div><div class="tiny soft">' + esc((preset.description || "日常查询节律") + "；每人 " + preset.stepsPerUser + " 步。") + '</div></div>' +
         '<button type="button" class="secondary-btn small-btn" data-action="rc-open-config" data-value="daily">模块设置 ›</button>' +
       '</div>';
     }
     const totals = moduleTotals(cfg, "resident");
     const isSample = cfg.accountSource === "daily-sample";
-    const left = '<div class="count-group module-strip-summary"><div class="strip-title-row"><span class="strip-title">模块与并发</span>' + chip(totals.moduleCount + " 个许可模块", "green") + '</div><button type="button" class="module-strip-main module-strip-link" data-action="rc-open-config" data-value="resident" aria-label="调整常驻活跃账号人数与模块并发（当前 ' + fmtCount(totals.accounts) + ' 人，并发合计 ' + totals.concurrency + ' / ' + maxConcurrencyFor() + '）">' + fmtCount(totals.accounts) + ' 人 · 并发合计 ' + totals.concurrency + ' / ' + maxConcurrencyFor() + '<span class="module-strip-edit">调整 ›</span></button><div class="tiny soft muted">同模块同时最多 N 个在跑，其余在线等待。</div></div>';
+    const configured = totals.accounts > 0;
+    const left = '<div class="count-group module-strip-summary"><div class="strip-title-row"><span class="strip-title">模块与并发</span>' + chip(configured ? totals.moduleCount + " 个功能模块" : "未配置", configured ? "green" : "neutral") + '</div><button type="button" class="module-strip-main module-strip-link" data-action="rc-open-config" data-value="resident" aria-label="调整常驻活跃账号人数与模块并发（当前 ' + fmtCount(totals.accounts) + ' 人，并发合计 ' + totals.concurrency + ' / ' + maxConcurrencyFor() + '）">' + (configured ? fmtCount(totals.accounts) + ' 人 · 并发合计 ' + totals.concurrency + ' / ' + maxConcurrencyFor() : "尚未选择模块、宏与账号") + '<span class="module-strip-edit">调整 ›</span></button><div class="tiny soft muted">同模块同时最多 N 个在跑，其余在线等待。</div></div>';
     return '<div class="control-strip resident-control-strip">' + left +
       '<div class="control-divider"></div>' +
       '<div class="intensity-group resident-macro-group"><div class="strip-title-row"><span class="strip-title">活动节奏</span>' + chip("已校准", "green") + '</div><div class="control-title">每账号 29–31 分钟随机 1 个只读宏</div><div class="tiny soft">均值 30 分钟 · 错峰 0–60 秒 · 连续两次不重复同一宏</div></div>' +
@@ -847,14 +801,15 @@
       const scenario = getScenario("write-isolated");
       const preset = getIntensity(cfg.intensity) || state.catalog.intensities[0];
       const ready = cardReady("write") && !state.busy;
+      const problem = cfgProblem(cfg, "write");
       const count = cfg.accountSource === "specified" ? cfg.userIds.length : cfg.count;
       const macroCount = (cfg.macroIds || []).length;
-      const sampleLine = cfg.accountSource === "specified" ? "账号：指定 " + count + " 人" : "样本：分层随机 " + count + " 人 · 预计 " + formatEstimate(estimateMs(Math.max(1, count), cfg.intensity));
+      const sampleLine = cfg.accountSource === "specified" ? "账号：指定 " + count + " 人" : "样本：随机抽取 " + count + " 人 · 预计 " + formatEstimate(estimateMs(Math.max(1, count), cfg.intensity));
       const titleChips = chip(count + " 人", "blue") + chip(preset.label, "neutral") + chip("写入", "amber") + chip(macroCount + " 个宏", "neutral");
       return '<div class="action-bar write-action-bar"><div class="action-info"><div class="action-title-row"><span class="action-title">隔离写入实验</span>' + titleChips + '</div>' +
         '<div class="action-line write-line">仅在本机 /write-lab 合成对象执行新增/修改/删除演练并回读；不连接真实目标系统。</div>' +
         '<div class="action-line accent write-accent">启动前需二次确认 · 写入不自动重试、不自动 LLM 自愈</div>' +
-        (ready ? "" : '<div class="action-line warning">' + esc((scenario && scenario.unavailableReason) || "请先完成卡片配置或检查可模拟账号。") + '</div>') +
+        (ready ? "" : '<div class="action-line warning">' + esc((scenario && scenario.unavailableReason) || problem || "请先完成卡片配置。") + '</div>') +
         '</div><div class="btn-col"><button type="button" class="primary-btn big write-primary-btn" data-action="start-run" aria-keyshortcuts="Control+Enter" aria-busy="' + (state.busy ? "true" : "false") + '"' + (!ready ? " disabled" : "") + '>' + (state.busy ? "正在创建…" : "▶ 开始写入实验") + '</button><span class="tiny soft kbd-hint"><kbd>Ctrl</kbd> + <kbd>Enter</kbd> 开始 · 需运行前确认</span></div></div>' +
         '<div class="safety-line"><div class="safety-items">' + safeItemHtml("amber", "仅本机 /write-lab 合成对象") + safeItemHtml("green", "不连接真实目标系统") + safeItemHtml("amber", "写入不自动重试 / 自愈") + '</div><span class="tiny soft">不使用 LLM · 写入与回读写入真实日志</span></div>';
     }
@@ -864,13 +819,17 @@
       const totals = moduleTotals(cfg, "daily");
       const problem = cfgProblem(cfg, "daily");
       const ready = cardReady("daily") && !state.busy;
-      const unavailable = !(scenario && scenario.ready) ? ((scenario && scenario.unavailableReason) || "该场景当前不可启动") : (eligible <= 0 ? "没有可模拟账号" : problem || "请先完成卡片配置或检查可模拟账号。");
-      const titleChips = chip(totals.accounts + " 人", "blue") + chip(totals.moduleCount + " 个模块", "neutral") + chip("并发合计 " + totals.concurrency, "neutral") + chip("只读", "green");
+      const emptyConfig = totals.accounts === 0 && eligible > 0 && !!(scenario && scenario.ready);
+      const unavailable = !(scenario && scenario.ready) ? ((scenario && scenario.unavailableReason) || "该场景当前不可启动") : (eligible <= 0 ? "没有可用账号，请先导入账号" : problem || "请先完成卡片配置或导入账号。");
+      const titleChips = emptyConfig ? chip("未配置", "neutral") + chip(preset.label, "neutral") + chip("只读", "green") : chip(totals.accounts + " 人", "blue") + chip(totals.moduleCount + " 个模块", "neutral") + chip("并发合计 " + totals.concurrency, "neutral") + chip("只读", "green");
+      const leadLine = emptyConfig ? "尚未配置模块、宏与账号；配置完成后可开始只读模拟。" : "按功能模块执行一次性只读批次；同模块同时最多 N 个账号运行，账号可多于 N，其余排队等待。";
+      const accentLine = "画像在开始只读模拟时随机分配 · 一次运行内固定；本次实际账号与模块归属将作为最近日常样本，常驻可沿用并锁定。";
+      const hint = ready ? '<kbd>Ctrl</kbd> + <kbd>Enter</kbd> 开始 · 只读' : "应用配置后可开始";
       return '<div class="action-bar"><div class="action-info"><div class="action-title-row"><span class="action-title">日常只读活跃</span>' + titleChips + '</div>' +
-        '<div class="action-line">按功能模块执行一次性只读批次；同模块同时最多 N 个账号运行，账号可多于 N，其余排队等待。</div>' +
-        '<div class="action-line accent">本次实际账号与模块归属将作为最近日常样本，常驻可沿用并锁定；每个动作写入真实日志。</div>' +
-        (ready ? "" : '<div class="action-line warning">' + esc(unavailable) + '</div>') +
-        '</div><div class="btn-col"><button type="button" class="primary-btn big" data-action="start-run" aria-keyshortcuts="Control+Enter" aria-busy="' + (state.busy ? "true" : "false") + '"' + (!ready ? " disabled" : "") + '>' + (state.busy ? "正在创建…" : "▶ 开始只读模拟") + '</button><span class="tiny soft kbd-hint"><kbd>Ctrl</kbd> + <kbd>Enter</kbd> 开始 · 只读</span></div></div>' +
+        '<div class="action-line">' + esc(leadLine) + '</div>' +
+        '<div class="action-line accent">' + esc(accentLine) + '</div>' +
+        (!ready && !emptyConfig ? '<div class="action-line warning">' + esc(unavailable) + '</div>' : "") +
+        '</div><div class="btn-col"><button type="button" class="primary-btn big" data-action="start-run" aria-keyshortcuts="Control+Enter" aria-busy="' + (state.busy ? "true" : "false") + '"' + (!ready ? " disabled" : "") + '>' + (state.busy ? "正在创建…" : "▶ 开始只读模拟") + '</button><span class="tiny soft kbd-hint">' + hint + '</span></div></div>' +
         '<div class="safety-line"><div class="safety-items">' + safeItemHtml("green", "G0/P0/P1 + P2 只读业务宏白名单") + safeItemHtml("green", "写 / 导出 / 副作用未加载") + safeItemHtml("green", "验证码 / 登录提示自动暂停") + '</div><span class="tiny soft">不使用 LLM 逐条思考 · 每个动作写入真实日志</span></div>';
     }
     const totals = moduleTotals(cfg, "resident");
@@ -880,7 +839,7 @@
     const currentMax = Number(state.catalog.limits.maxBrowsers || 0);
     const warn = count > 0 ? "启动后进入专用运行面板；全局在线槽自动匹配为 ≥ " + count + " 且 ≤64（当前 " + currentMax + "，停止后恢复）" : "请先完成常驻账号池配置";
     const problem = cfgProblem(cfg, "resident");
-    const unavailable = !ready ? (eligibleAccountCount() <= 0 ? "没有可模拟账号" : (problem || "请检查业务宏与账号池配置")) : "";
+    const unavailable = !ready ? (eligibleAccountCount() <= 0 ? "没有可用账号" : (problem || "请检查业务宏与账号池配置")) : "";
     return '<div class="action-bar resident-action-bar"><div class="action-info"><div class="action-title-row"><span class="action-title">常驻活跃</span>' + chip((count || 0) + " 个账号", "blue") + chip(sourceLabel, "blue") + chip("只读", "green") + '</div>' +
       '<div class="action-line">每个账号保持在线，每 29–31 分钟在所属模块内随机做 1 个只读宏；模块同时最多 N 个在跑，其余在线等待。</div>' +
       '<div class="action-line ' + (count > 15 ? "amber-text" : "accent") + '">' + esc(warn) + '</div>' +
@@ -1004,7 +963,7 @@
     }
     const macroCount = Array.isArray(request.macroIds) ? request.macroIds.length : 166;
     const count = Number(request.userCount || 0);
-    const sample = request.userIds ? "指定账号 " + count + " 人" : "分层随机 " + count + " 人";
+    const sample = request.userIds ? "指定账号 " + count + " 人" : "随机抽取 " + count + " 人";
     const writeList = writeMacros();
     const chosenMacros = new Set(Array.isArray(request.macroIds) && request.macroIds.length ? request.macroIds : writeList.map((m) => m.id));
     const typeOrder = WRITE_TYPE_ORDER.map((type) => ({ type, count: writeList.filter((m) => (m.actionType || "写入") === type && chosenMacros.has(m.id)).length }));
@@ -1032,7 +991,7 @@
   function cardDisplayName(card) { return card === "daily" ? "日常只读活跃" : card === "resident" ? "常驻活跃" : "隔离写入实验"; }
   function cloneCardDraft(card) {
     const cfg = state.cardConfig[card] || {};
-    if (card === "write") return { macroIds: (cfg.macroIds || []).slice(), accountSource: cfg.accountSource || "random", userIds: (cfg.userIds || []).slice(), count: cfg.count || 6, intensity: cfg.intensity || "light" };
+    if (card === "write") return { macroIds: (cfg.macroIds || []).slice(), accountSource: cfg.accountSource || "random", userIds: (cfg.userIds || []).slice(), count: Number(cfg.count) || 0, intensity: cfg.intensity || "light" };
     if (card === "daily") return { modules: normalizeModules(cfg.modules, "daily"), intensity: cfg.intensity || "standard" };
     const draft = { accountSource: cfg.accountSource === "daily-sample" ? "daily-sample" : "custom", dailyRunId: cfg.dailyRunId || "", modules: normalizeModules(cfg.modules, "resident") };
     if (draft.accountSource === "daily-sample") syncDraftWithSample(draft);
@@ -1088,10 +1047,10 @@
       const def = moduleDef(sm.moduleId);
       if (!def) return;
       let entry = entries.find((e) => e.moduleId === sm.moduleId);
-      if (!entry) { entry = { moduleId: sm.moduleId, enabled: true, macroIds: moduleMacroIds(def, "resident"), userIds: [], concurrency: Math.max(1, Math.min(DEFAULT_RESIDENT_CONCURRENCY, sm.userCount || 1)) }; entries.push(entry); }
+      if (!entry) { entry = { moduleId: sm.moduleId, enabled: true, macroIds: moduleMacroIds(def, "resident"), userIds: [], concurrency: Math.max(1, Math.min(1, sm.userCount || 1)) }; entries.push(entry); }
       if (!Array.isArray(entry.macroIds)) entry.macroIds = moduleMacroIds(def, "resident");
       let conc = Number(entry.concurrency);
-      if (!Number.isInteger(conc) || conc < 1) conc = Math.max(1, Math.min(DEFAULT_RESIDENT_CONCURRENCY, sm.userCount || 1));
+      if (!Number.isInteger(conc) || conc < 1) conc = Math.max(1, Math.min(1, sm.userCount || 1));
       if (sm.userCount > 0 && conc > sm.userCount) conc = sm.userCount;
       entry.concurrency = conc;
     });
@@ -1142,7 +1101,7 @@
     (ui && ui.draft && Array.isArray(ui.draft.modules) ? ui.draft.modules : []).forEach((m) => { if (m && m.moduleId !== moduleId && Array.isArray(m.userIds)) others += m.userIds.length; });
     const current = entry && Array.isArray(entry.userIds) ? entry.userIds.length : 0;
     if (others + current >= limits.maxAccounts) return (ui.card === "daily" ? "日常" : "常驻") + "账号人数合计最多 " + limits.maxAccounts + " 人";
-    return "没有更多可模拟账号可分配到该模块（可模拟账号池共 " + accountIdsPool().length + " 人）";
+    return "没有更多可用账号可分配到该模块（授权账号共 " + accountIdsPool().length + " 人）";
   }
   function applyDraftAccountCount(moduleId, target) {
     const ui = state.cardConfigUi; const entry = draftModuleEntry(moduleId);
@@ -1154,12 +1113,8 @@
     (ui.draft.modules || []).forEach((m) => { if (m && m.moduleId !== moduleId && Array.isArray(m.userIds)) m.userIds.forEach((id) => usedByOthers.add(id)); });
     let ids = Array.isArray(entry.userIds) ? entry.userIds.slice() : [];
     const desired = Math.max(0, Math.floor(Number(target) || 0));
+    if (desired > ids.length) return ids.length;
     if (desired < ids.length) ids = ids.slice(0, desired);
-    while (ids.length < desired) {
-      const next = pool.find((id) => !ids.includes(id) && !usedByOthers.has(id));
-      if (!next) break;
-      ids.push(next);
-    }
     entry.userIds = ids;
     entry.enabled = ids.length > 0;
     clampEntryConcurrency(entry);
@@ -1196,7 +1151,7 @@
     if (target > max) target = max;
     if (target > 64) target = 64;
     applyDraftAccountCount(moduleId, target);
-    if (Number(text) > target) showToast("账号人数最多 " + target + " 人（受可模拟账号池与合计上限约束）", "error");
+    if (Number(text) > target) showToast("账号人数最多 " + target + " 人（受授权账号数与合计上限约束）", "error");
     render();
     return true;
   }
@@ -1230,7 +1185,7 @@
     if (!Array.isArray(entry.userIds)) entry.userIds = [];
     if (ui.card === "daily" || ui.card === "resident") {
       const raw = rawAccounts().find((a) => a && a.userId === userId);
-      if (!raw || raw.eligible === false || raw.simulatable === false) { showToast("该账号不存在或不可模拟，不能加入模块", "error"); return; }
+      if (!raw) { showToast("该账号不存在，不能加入模块", "error"); return; }
     }
     if (entry.userIds.includes(userId)) {
       entry.userIds = entry.userIds.filter((id) => id !== userId);
@@ -1363,10 +1318,10 @@
   function accountBatchNoMatchMessage(counts) {
     const parts = [];
     if (counts.ownedCount > 0) parts.push("已属其他模块 " + counts.ownedCount + " 人");
-    if (counts.unavailableCount > 0) parts.push("不可模拟 " + counts.unavailableCount + " 人");
+    if (counts.unavailableCount > 0) parts.push("不可用 " + counts.unavailableCount + " 人");
     if (counts.missingCount > 0) parts.push("未找到 " + counts.missingCount + " 人");
     if (counts.ambiguousCount > 0) parts.push("姓名重复 " + counts.ambiguousCount + " 人");
-    if (!parts.length) parts.push("没有匹配到可模拟账号");
+    if (!parts.length) parts.push("没有匹配到可用账号");
     return "未匹配并选中任何账号：" + parts.join("、") + "；原选择未改变。";
   }
   function applyModuleAccountMatchResult(moduleId, result, meta) {
@@ -1570,7 +1525,7 @@
       const selectedSet = new Set(draft.macroIds);
       listHtml = '<div class="cfg-macro-list-wrap"><input id="cfg-macro-search" class="cfg-search" type="search" data-cfg-search="macro" placeholder="搜索宏编号、名称或说明" autocomplete="off" spellcheck="false" value="' + esc(ui.macroSearch) + '" aria-label="搜索业务宏"><div class="cfg-macro-list">' + (rows.length ? rows.map((m) => '<button type="button" class="cfg-macro-row' + (selectedSet.has(m.id) ? " checked" : "") + '" data-action="cfg-toggle-macro" data-value="' + esc(m.id) + '" aria-pressed="' + (selectedSet.has(m.id) ? "true" : "false") + '"><span class="cfg-check">' + (selectedSet.has(m.id) ? "✓" : "") + '</span><span class="cfg-macro-id mono">' + esc(m.id) + '</span><span class="cfg-macro-title">' + esc(m.title) + '</span>' + (card === "write" ? '<span class="cfg-macro-batch">写入</span>' : '<span class="cfg-macro-batch">' + esc(m.batch || "") + '</span>') + '</button>').join("") : '<div class="tiny soft cfg-empty">没有匹配的业务宏</div>') + '</div></div>';
     }
-    return '<div class="cfg-section"><div class="cfg-section-head"><span class="cfg-section-title">业务宏</span>' + chip("已选 " + draft.macroIds.length + " / " + allowedMacros(card).length, "blue") + '</div><div class="cfg-groups">' + tiles + '</div><div class="cfg-macro-links"><span class="tiny soft">默认整批勾选；仅在本机合成对象上演练。</span><button type="button" class="link-btn" data-action="cfg-toggle-macro-list">' + (ui.showMacroList ? "收起逐项选择 ›" : "逐项选择宏 ›") + '</button></div>' + listHtml + '</div>';
+    return '<div class="cfg-section"><div class="cfg-section-head"><span class="cfg-section-title">业务宏</span>' + chip("已选 " + draft.macroIds.length + " / " + allowedMacros(card).length, "blue") + '</div><div class="cfg-groups">' + tiles + '</div><div class="cfg-macro-links"><span class="tiny soft">请选择要执行的隔离写入宏；它们只在本机合成对象上演练。</span><button type="button" class="link-btn" data-action="cfg-toggle-macro-list">' + (ui.showMacroList ? "收起逐项选择 ›" : "逐项选择宏 ›") + '</button></div>' + listHtml + '</div>';
   }
   function renderAccountPicker(draft, card, max) {
     const ui = state.cardConfigUi;
@@ -1634,9 +1589,9 @@
     if (!def || !entry) return "";
     const current = new Set(Array.isArray(entry.userIds) ? entry.userIds : []);
     const total = (ui.draft.modules || []).reduce((sum, m) => sum + (Array.isArray(m && m.userIds) ? m.userIds.length : 0), 0);
-    const head = '<div class="cfg-panel-head"><strong>指定账号 · ' + esc(def.name) + '</strong><span class="tiny soft">已选 ' + current.size + ' 人 · 账号池 ' + total + ' / ' + moduleLimits().maxAccounts + '</span><button type="button" class="link-btn" data-action="cfg-close-module-accounts">收起</button></div>';
-    if (ui.accountsLoading) return '<div class="cfg-module-panel cfg-account-picker" role="group" aria-label="为' + esc(def.name) + '指定账号">' + head + '<div class="cfg-account-note">正在读取账号清单…</div></div>';
-    if (ui.accountsError) return '<div class="cfg-module-panel cfg-account-picker" role="group" aria-label="为' + esc(def.name) + '指定账号">' + head + '<div class="cfg-account-note warning">账号清单读取失败：' + esc(ui.accountsError) + '</div></div>';
+    const head = '<div class="cfg-panel-head"><strong>选择账号 · ' + esc(def.name) + '</strong><span class="tiny soft">已选 ' + current.size + ' 人 · 账号池 ' + total + ' / ' + moduleLimits().maxAccounts + '</span><button type="button" class="link-btn" data-action="cfg-close-module-accounts">收起</button></div>';
+    if (ui.accountsLoading) return '<div class="cfg-module-panel cfg-account-picker" role="group" aria-label="为' + esc(def.name) + '选择账号">' + head + '<div class="cfg-account-note">正在读取账号清单…</div></div>';
+    if (ui.accountsError) return '<div class="cfg-module-panel cfg-account-picker" role="group" aria-label="为' + esc(def.name) + '选择账号">' + head + '<div class="cfg-account-note warning">账号清单读取失败：' + esc(ui.accountsError) + '</div></div>';
     const accounts = accountPool();
     const query = (ui.accountSearch || "").trim().toLowerCase();
     const rows = accounts.filter((a) => !query || [a.userId, a.displayName || "", a.role || ""].join(" ").toLowerCase().includes(query));
@@ -1649,7 +1604,7 @@
       const owner = (ui.draft.modules || []).find((m) => m && m.moduleId !== moduleId && Array.isArray(m.userIds) && m.userIds.includes(id));
       const ownerDef = owner ? moduleDef(owner.moduleId) : null;
       return '<button type="button" class="cfg-account-row' + (checked ? " checked" : "") + (owner ? " owned" : "") + '" data-action="cfg-toggle-account" data-module="' + esc(moduleId) + '" data-value="' + esc(id) + '" aria-pressed="' + (checked ? "true" : "false") + '"' + disabledAttr + '><span class="cfg-check">' + (checked ? "✓" : "") + '</span><span class="cfg-account-name">' + esc(a.displayName || id) + '</span><span class="cfg-account-role">' + esc(a.role || "未指定") + '</span>' + (owner ? '<span class="chip neutral cfg-owner-chip">已属 ' + esc(ownerDef ? ownerDef.name : owner.moduleId) + '</span>' : "") + '<span class="cfg-account-id mono">' + esc(id) + '</span></button>';
-    }).join("") : '<div class="tiny soft cfg-empty">' + (accounts.length ? "没有匹配账号" : "暂无可模拟账号；请在“管理账号”中导入并匹配画像") + '</div>';
+    }).join("") : '<div class="tiny soft cfg-empty">' + (accounts.length ? "没有匹配账号" : "尚未导入账号；请先在“管理账号”中导入账号") + '</div>';
     const toolbar = '<div class="cfg-account-toolbar" role="group" aria-label="批量选择' + esc(def.name) + '账号">' +
       '<input id="cfg-account-search" class="cfg-search" type="search" data-cfg-search="account" placeholder="搜索姓名、角色或账号" autocomplete="off" spellcheck="false" value="' + esc(ui.accountSearch || "") + '" aria-label="搜索姓名、角色或账号">' +
       '<button type="button" class="cfg-account-tool-btn" data-action="cfg-module-accounts-upload" data-value="' + esc(moduleId) + '" aria-label="上传 Excel 名单" title="上传 Excel 名单（.xlsx / .xls / .csv / .tsv，≤5 MB）"' + disabledAttr + '><span class="cfg-tool-icon" aria-hidden="true">↑</span>上传 Excel</button>' +
@@ -1669,7 +1624,7 @@
       const detailParts = [];
       if (r.missingCount > 0) detailParts.push("未找到 " + r.missingCount + " 人");
       if (r.ambiguousCount > 0) detailParts.push("姓名重复 " + r.ambiguousCount + " 人");
-      if (r.unavailableCount > 0) detailParts.push("不可模拟 " + r.unavailableCount + " 人");
+      if (r.unavailableCount > 0) detailParts.push("不可用 " + r.unavailableCount + " 人");
       const detailTitle = detailParts.join(" · ") || "全部匹配";
       const sourceLabel = r.source === "file" ? r.filename : "粘贴名单";
       const chipsHtml = '<span class="chip green">已匹配并选中 ' + fmtCount(r.selectedCount) + ' 人</span>' +
@@ -1680,7 +1635,7 @@
     } else {
       areaHtml = '<div class="cfg-account-hint">' + dot("blue") + '<span>按账号或姓名批量选中本模块账号；已属其他模块的账号会跳过。</span></div>';
     }
-    return '<div class="cfg-module-panel cfg-account-picker" role="group" aria-label="为' + esc(def.name) + '指定账号">' + head + toolbar + busyHtml + errorHtml + areaHtml + '<div class="cfg-account-list">' + rowHtml + '</div></div>';
+    return '<div class="cfg-module-panel cfg-account-picker" role="group" aria-label="为' + esc(def.name) + '选择账号">' + head + toolbar + busyHtml + errorHtml + areaHtml + '<div class="cfg-account-list">' + rowHtml + '</div></div>';
   }
   function renderModuleRows(draft, card, lockSample) {
     const ui = state.cardConfigUi;
@@ -1696,7 +1651,8 @@
       const accountsCount = sm ? Number(sm.userCount || 0) : (Array.isArray(entry.userIds) ? entry.userIds.length : 0);
       const enabled = sm ? true : accountsCount > 0;
       let macroLabel;
-      if (card === "resident") macroLabel = (allowed.length > 0 && selected.length === allowed.length) ? allowed.length + " 个已校准" : "已选 " + selected.length + " / " + allowed.length + " 个已校准";
+      if (!selected.length) macroLabel = "未选择";
+      else if (card === "resident") macroLabel = (allowed.length > 0 && selected.length === allowed.length) ? allowed.length + " 个已校准" : "已选 " + selected.length + " / " + allowed.length + " 个已校准";
       else macroLabel = (allowed.length > 0 && selected.length === allowed.length) ? allowed.length + " 个只读宏" : "已选 " + selected.length + " / " + allowed.length + " 个只读宏";
       const reviewChip = reviewIds.length ? '<span class="chip amber cfg-review-chip">待复核 ' + reviewIds.length + '</span>' : "";
       const macroCell = '<div class="cfg-module-cell macro" data-label="宏范围"><div class="cfg-module-macro-line"><span class="cfg-module-macro-main">' + esc(macroLabel) + '</span>' + reviewChip + '</div><button type="button" class="link-btn cfg-module-link" data-action="cfg-open-module-macros" data-value="' + esc(def.id) + '">' + (ui.macroModuleId === def.id ? "收起宏选择 ›" : "选择宏 ›") + '</button></div>';
@@ -1704,18 +1660,14 @@
       if (sm) {
         accountCell = '<div class="cfg-module-cell accounts locked" data-label="账号人数"><div class="cfg-account-count-readonly" aria-label="' + esc(def.name + "账号人数 " + fmtCount(sm.userCount) + " 人，已锁定") + '"><strong>' + fmtCount(sm.userCount) + '</strong> 人 · 已锁定</div><div class="cfg-module-lock">随样本沿用</div></div>';
       } else {
-        const maxCount = draftModuleMaxAccountCount(def.id);
-        accountCell = '<div class="cfg-module-cell accounts" data-label="账号人数"><div class="cfg-num-stepper cfg-account-stepper" role="group" aria-label="' + esc(def.name + "账号人数") + '">' +
-          '<button type="button" class="step-btn" data-action="cfg-module-accounts-dec" data-value="' + esc(def.id) + '" aria-label="减少' + esc(def.name) + '账号人数"' + (accountsCount <= 0 ? " disabled" : "") + '>−</button>' +
-          '<input id="cfg-account-count-' + esc(def.id) + '" class="cfg-num-input cfg-account-count-input" type="number" inputmode="numeric" min="0" max="' + maxCount + '" step="1" value="' + esc(String(accountsCount)) + '" data-module-account-count="' + esc(def.id) + '" aria-label="' + esc(def.name + "账号人数") + '" title="可直接输入账号人数，或点“指定账号 ›”手工选择">' +
-          '<button type="button" class="step-btn" data-action="cfg-module-accounts-inc" data-value="' + esc(def.id) + '" aria-label="增加' + esc(def.name) + '账号人数"' + (accountsCount >= maxCount ? " disabled" : "") + '>＋</button>' +
-          '</div><div class="cfg-account-cell-links"><button type="button" class="link-btn cfg-module-link" data-action="cfg-open-module-accounts" data-value="' + esc(def.id) + '">' + (ui.accountModuleId === def.id ? "收起账号选择 ›" : "指定账号 ›") + '</button>' + (enabled ? "" : '<span class="tiny soft">未启用</span>') + '</div></div>';
+        accountCell = '<div class="cfg-module-cell accounts" data-label="账号"><div class="cfg-account-count-readonly" aria-label="' + esc(def.name + (accountsCount ? "已选账号 " + fmtCount(accountsCount) + " 人" : "尚未选择账号")) + '"><strong>' + (accountsCount ? fmtCount(accountsCount) : "未选择") + '</strong>' + (accountsCount ? " 人" : "") + '</div><div class="cfg-account-cell-links"><button type="button" class="link-btn cfg-module-link" data-action="cfg-open-module-accounts" data-value="' + esc(def.id) + '">' + (ui.accountModuleId === def.id ? "收起账号选择 ›" : (accountsCount ? "修改账号 ›" : "选择账号 ›")) + '</button></div></div>';
       }
       const rawConc = Number(entry.concurrency);
       const conc = accountsCount > 0 ? (Number.isInteger(rawConc) && rawConc >= 1 ? Math.min(64, rawConc) : 1) : 1;
       const maxConc = accountsCount > 0 ? Math.max(1, Math.min(64, accountsCount)) : 1;
       const concDisabled = accountsCount <= 0;
-      const concCell = '<div class="cfg-module-cell concurrency" data-label="并发 N"><div class="cfg-num-stepper" role="group" aria-label="' + esc(def.name + "并发 N") + '"><button type="button" class="step-btn" data-action="cfg-module-concurrency-dec" data-value="' + esc(def.id) + '" aria-label="减少' + esc(def.name) + '并发 N"' + (concDisabled || conc <= 1 ? " disabled" : "") + '>−</button><input id="cfg-concurrency-' + esc(def.id) + '" class="cfg-num-input" type="number" inputmode="numeric" min="1" max="' + maxConc + '" step="1" value="' + esc(String(conc)) + '" data-module-concurrency="' + esc(def.id) + '" aria-label="' + esc(def.name + "并发 N") + '"' + (concDisabled ? " disabled" : "") + '><button type="button" class="step-btn" data-action="cfg-module-concurrency-inc" data-value="' + esc(def.id) + '" aria-label="增加' + esc(def.name) + '并发 N"' + (concDisabled || conc >= maxConc ? " disabled" : "") + '>＋</button></div></div>';
+      const concValue = concDisabled ? "" : String(conc);
+      const concCell = '<div class="cfg-module-cell concurrency" data-label="并发 N"><div class="cfg-num-stepper" role="group" aria-label="' + esc(def.name + "并发 N") + '"><button type="button" class="step-btn" data-action="cfg-module-concurrency-dec" data-value="' + esc(def.id) + '" aria-label="减少' + esc(def.name) + '并发 N"' + (concDisabled || conc <= 1 ? " disabled" : "") + '>−</button><input id="cfg-concurrency-' + esc(def.id) + '" class="cfg-num-input" type="number" inputmode="numeric" min="1" max="' + maxConc + '" step="1" value="' + esc(concValue) + '" placeholder="—" data-module-concurrency="' + esc(def.id) + '" aria-label="' + esc(def.name + "并发 N") + '"' + (concDisabled ? " disabled" : "") + '><button type="button" class="step-btn" data-action="cfg-module-concurrency-inc" data-value="' + esc(def.id) + '" aria-label="增加' + esc(def.name) + '并发 N"' + (concDisabled || conc >= maxConc ? " disabled" : "") + '>＋</button></div></div>';
       const nameCell = '<div class="cfg-module-cell name"><div class="cfg-module-name">' + dot(card === "resident" ? "green" : "blue") + '<span>' + esc(def.name) + '</span></div></div>';
       return '<div class="cfg-module-row' + (card === "resident" ? " resident" : "") + (enabled ? "" : " disabled") + '" data-module-row="' + esc(def.id) + '">' + nameCell + macroCell + accountCell + concCell + '</div>';
     }).join("");
@@ -1724,13 +1676,16 @@
     const defs = moduleDefs();
     const parts = []; let total = 0;
     defs.forEach((def) => { const ids = moduleReviewMacroIds(def, "daily"); if (ids.length) { total += ids.length; parts.push(def.name + " " + ids.length + " 个（" + ids.join("、") + "）"); } });
-    return '<div class="cfg-notes"><div class="cfg-note-line">' + dot("blue") + '<span>账号人数可多于并发 N：同一模块同时最多 N 个账号执行宏，其余账号排队等待；超出并发的账号不会被取消。</span></div><div class="cfg-note-line">' + dot("blue") + '<span>账号人数可直接用 −/＋ 从可模拟账号池按顺序补齐，或点“指定账号 ›”手工精确选择；0 人表示该模块不启用，人数减少时并发 N 自动钳制到不超过人数。</span></div>' + (total ? '<div class="cfg-note-line amber">' + dot("amber") + '<span>待复核 ' + total + ' 个暂按建议归属：' + esc(parts.join("；")) + '。</span></div>' : "") + '</div>';
+    return '<div class="cfg-notes"><div class="cfg-note-line">' + dot("blue") + '<span>每个模块需分别选择宏和账号；未选择的模块不参与本次模拟。</span></div><div class="cfg-note-line">' + dot("blue") + '<span>选中宏与账号后方可编辑并发 N；同一账号只能属于一个模块，并发 N 不能超过已选账号数。</span></div><div class="cfg-note-line">' + dot("blue") + '<span>账号只通过「选择账号 ›」加入：沿用现有选择面板，可搜索账号、上传 Excel 或粘贴名单。</span></div>' + (total ? '<div class="cfg-note-line amber">' + dot("amber") + '<span>待复核 ' + total + ' 个暂按建议归属：' + esc(parts.join("；")) + '。</span></div>' : "") + '</div>';
   }
   function renderResidentNotesHtml() {
     const defs = moduleDefs(); const limits = moduleLimits();
     let totalCal = 0; let revTotal = 0; const parts = [];
     defs.forEach((def) => { totalCal += moduleMacroIds(def, "resident").length; const ids = moduleReviewMacroIds(def, "resident"); if (ids.length) { revTotal += ids.length; parts.push(def.name + " " + ids.join("、")); } });
-    return '<div class="cfg-notes"><div class="cfg-note-line">' + dot("blue") + '<span>每个账号只属于 1 个模块；每账号每次完成后在 29–31 分钟内独立随机下一次（均值 30 分钟）。账号人数可用 −/＋ 从可模拟账号池按顺序补齐或点“指定账号 ›”手工精确选择，0 人表示该模块不启用，总数 ≤' + limits.maxAccounts + '。</span></div>' + (totalCal ? '<div class="cfg-note-line amber">' + dot("amber") + '<span>常驻仅用已校准 G0/P0/P1 共 ' + totalCal + ' 个；' + (revTotal ? '其中待复核 ' + revTotal + ' 个（' + esc(parts.join("；")) + '）暂按建议归属计入各模块，': "") + '其余 ' + (totalCal - revTotal) + ' 个已确认。</span></div>' : "") + '</div>';
+    return '<div class="cfg-notes"><div class="cfg-note-line">' + dot("blue") + '<span>每个账号只属于 1 个模块；每账号每次完成后在 29–31 分钟内独立随机下一次（均值 30 分钟）。请用“选择账号 ›”手工选择本模块账号，可用搜索、上传或粘贴名单；未选择账号的模块不启用，总数 ≤' + limits.maxAccounts + '。</span></div>' + (totalCal ? '<div class="cfg-note-line amber">' + dot("amber") + '<span>常驻仅用已校准 G0/P0/P1 共 ' + totalCal + ' 个；' + (revTotal ? '其中待复核 ' + revTotal + ' 个（' + esc(parts.join("；")) + '）暂按建议归属计入各模块，': "") + '其余 ' + (totalCal - revTotal) + ' 个已确认。</span></div>' : "") + '</div>';
+  }
+  function renderProfileNoteHtml() {
+    return '<div class="cfg-profile-note">' + dot("blue") + '<div><div class="cfg-profile-note-title">画像 · 开始只读模拟时随机分配</div><div class="tiny soft">本次参与账号随机分配到五类画像；一次运行内固定，不写回账号清单。</div></div></div>';
   }
   function renderModuleSummaryBoxes(card, draft) {
     const totals = moduleTotals(draft, card);
@@ -1742,6 +1697,7 @@
     const currentMax = Number((state.catalog && state.catalog.limits && state.catalog.limits.maxBrowsers) || 0);
     const autoSlots = Math.min(64, Math.max(currentMax, accounts));
     const meter = '<div class="cfg-meter" role="presentation"><div class="cfg-meter-fill' + (over ? " over" : "") + '" style="width:' + pct + '%"></div></div>';
+    if (totals.moduleCount === 0) return '<div class="cfg-empty-summary" role="status">' + dot("gray") + '<strong>尚未配置</strong><span class="tiny soft">至少配置 1 个模块后应用</span></div>';
     if (card === "daily") {
       return '<div class="cfg-summary-grid single"><div class="cfg-summary-box"><div class="cfg-summary-head"><span class="cfg-section-title">模块并发合计</span>' + chip(over ? "超过 " + limits.maxConcurrencyTotal : "未超过 " + limits.maxConcurrencyTotal, over ? "red" : "green") + '<span class="cfg-summary-value"><strong>' + concurrency + '</strong> / ' + limits.maxConcurrencyTotal + '</span></div>' + meter + '<div class="tiny soft">各模块 N 相加不得超过 ' + limits.maxConcurrencyTotal + '；账号可多于并发 N，超出部分在同一模块内排队等待。</div></div><div class="cfg-sample-note">' + dot("blue") + '<div><div class="cfg-sample-title">日常样本可沿用 <span class="chip green">应用后生效</span></div><div class="tiny soft">应用后，以上各模块账号及归属将成为“最近日常样本”；常驻沿用时会锁定账号与模块，仍可调整并发与宏范围。</div></div></div></div>';
     }
@@ -1753,7 +1709,7 @@
       (draft.accountSource === "specified"
         ? '<div class="cfg-custom-row"><span class="specified-count">已指定 ' + draft.userIds.length + ' 个账号</span><button type="button" class="link-btn" data-action="cfg-account-mode" data-value="random">改用随机抽样 ›</button></div>'
         : '<div class="cfg-custom-row"><span class="cfg-stepper"><button type="button" class="step-btn" data-action="cfg-count-dec" aria-label="减少人数">−</button><span class="cfg-count-value">' + esc(String(draft.count)) + ' 人</span><button type="button" class="step-btn" data-action="cfg-count-inc" aria-label="增加人数">＋</button><span class="count-max">/ ' + max + ' 人</span></span><button type="button" class="link-btn" data-action="cfg-account-mode" data-value="specified">指定账号 ›</button></div>') +
-      '<div class="tiny soft">默认 6 人；仅在本机 /write-lab 合成对象上执行。</div>' + renderAccountPicker(draft, "write", max) + '</div>';
+      '<div class="tiny soft">仅在本机 /write-lab 合成对象上执行。</div>' + renderAccountPicker(draft, "write", max) + '</div>';
     const effect = '<div class="cfg-effect"><div class="cfg-effect-title">应用后</div><div class="chips">' + chip(draft.macroIds.length + " 个业务宏", "blue") + chip((draft.accountSource === "specified" ? draft.userIds.length : draft.count) + " 人 · " + (draft.accountSource === "specified" ? "指定" : "随机"), "neutral") + chip(getIntensity(draft.intensity)?.label || "轻量", "neutral") + '</div><div class="tiny soft">仅在本机 /write-lab 合成对象执行；不自动重试、不自愈；启动前需确认。</div></div>';
     return '<div class="modal-backdrop drawer-backdrop" data-modal="card-config" role="dialog" aria-modal="true" aria-labelledby="card-config-title"><aside class="drawer-panel card-config-drawer"><div class="drawer-head"><div class="drawer-kicker">隔离写入实验 · 卡片配置</div><div class="drawer-head-row"><h2 class="drawer-title" id="card-config-title">配置宏与账号</h2><span class="drawer-head-right"><button type="button" class="drawer-close" data-action="close-card-config" data-autofocus aria-label="关闭卡片配置">×</button></span></div><div class="tiny soft">只作用于“隔离写入实验”卡片。</div></div><div class="drawer-body cfg-body">' + renderMacroPicker(draft, "write") + '<div class="cfg-section"><div class="cfg-section-head"><span class="cfg-section-title">账号来源</span><span class="tiny soft">只影响本卡片</span></div><div class="cfg-account-title">自定义账号</div>' + accountPanel + '</div>' + effect + '</div><div class="drawer-foot"><div class="cfg-footer"><span class="tiny soft">' + (problem ? esc(problem) : "仅作用于当前卡片") + '</span><div class="cfg-footer-actions"><button type="button" class="secondary-btn small-btn" data-action="close-card-config">取消</button><button type="button" class="primary-btn small-btn" data-action="apply-card-config"' + (problem ? " disabled" : "") + '>应用配置</button></div></div></div></aside></div>';
   }
@@ -1765,7 +1721,7 @@
     const header = '<div class="drawer-head"><div class="drawer-kicker">' + esc(cardDisplayName(card)) + ' · 卡片配置</div><div class="drawer-head-row"><h2 class="drawer-title" id="card-config-title">' + (isResident ? "配置常驻模块" : "配置日常模块") + '</h2><span class="drawer-head-right"><button type="button" class="drawer-close" data-action="close-card-config" data-autofocus aria-label="关闭卡片配置">×</button></span></div><div class="tiny soft">只作用于“' + esc(cardDisplayName(card)) + '”卡片；每个账号同一时刻只属于一个功能模块。</div></div>';
     let body = "";
     if (!moduleDefs().length) {
-      body = '<div class="cfg-account-note warning">服务端尚未提供许可模块配置（catalog.modules），暂时无法配置日常与常驻模块。</div>';
+      body = '<div class="cfg-account-note warning">服务端尚未提供功能模块配置（catalog.modules），暂时无法配置日常与常驻模块。</div>';
     } else if (isResident) {
       const tabs = '<div class="cfg-seg cfg-resident-tabs" role="group" aria-label="账号来源"><button type="button" class="cfg-seg-btn' + (draft.accountSource === "daily-sample" ? " selected" : "") + '" data-action="cfg-account-source" data-value="daily-sample" aria-pressed="' + (draft.accountSource === "daily-sample" ? "true" : "false") + '">沿用日常样本</button><button type="button" class="cfg-seg-btn' + (draft.accountSource === "custom" ? " selected" : "") + '" data-action="cfg-account-source" data-value="custom" aria-pressed="' + (draft.accountSource === "custom" ? "true" : "false") + '">自定义分配</button></div>';
       if (draft.accountSource === "daily-sample") {
@@ -1775,17 +1731,19 @@
         else if (Number(sample.userCount || 0) > limits.maxAccounts) banner = '<div class="cfg-account-note warning">最近日常样本有 ' + fmtCount(sample.userCount) + ' 人，超过常驻上限 ' + limits.maxAccounts + '；请改用“自定义分配”或将日常样本调小。</div>';
         else if (!smods.length) banner = '<div class="cfg-account-note warning">最近日常样本没有可沿用的模块归属（可能由旧版本创建）；请先运行一次新的日常只读任务，或改用“自定义分配”。</div>';
         else banner = '<div class="cfg-account-note cfg-sample-banner"><div class="cfg-sample-title">最近日常样本 · ' + fmtCount(sample.userCount) + ' 人 · ' + smods.length + ' 个模块</div>' + chip("账号与模块已锁定", "green") + '<div class="tiny soft">账号及各自所属模块沿用最近完成的日常样本并锁定；下方并发 N 与宏范围仍可调整。</div></div>';
-        const rows = smods.length ? '<div class="cfg-section-head cfg-resident-section-head"><span class="cfg-section-title">按模块配置并发与宏</span><span class="tiny soft">账号归属来自日常样本 · 已锁定</span></div><div class="cfg-module-head"><span>功能模块</span><span>宏范围</span><span>账号人数</span><span>并发 N</span></div>' + renderModuleRows(draft, card, smods) : "";
+        const rows = smods.length ? '<div class="cfg-section-head cfg-resident-section-head"><span class="cfg-section-title">按模块配置并发与宏</span><span class="tiny soft">账号归属来自日常样本 · 已锁定</span></div><div class="cfg-module-head"><span>功能模块</span><span>宏范围</span><span>账号</span><span>并发 N</span></div>' + renderModuleRows(draft, card, smods) : "";
         body = '<div class="cfg-section">' + tabs + banner + rows + renderModuleMacroPanel(ui, card) + '</div>' + renderResidentNotesHtml() + renderModuleSummaryBoxes(card, draft);
       } else {
         const totals = moduleTotals(draft, "resident");
-        body = '<div class="cfg-section">' + tabs + '<div class="cfg-account-note cfg-custom-banner"><div><span class="cfg-custom-title">自定义分配账号 · ' + fmtCount(totals.accounts) + ' 人</span> ' + chip("每账号仅属 1 个模块", "blue") + '</div><div class="tiny soft">可直接用各模块“账号人数” −/＋ 从可模拟账号池按顺序补齐，或点“指定账号 ›”手工精确选择；已在其他模块的账号不可重复选择，账号池合计不超过 ' + limits.maxAccounts + ' 人，0 人表示该模块不启用。</div></div><div class="cfg-section-head cfg-resident-section-head"><span class="cfg-section-title">按模块配置并发与宏</span><span class="tiny soft">账号池 ' + fmtCount(totals.accounts) + ' / ' + limits.maxAccounts + ' 人</span></div><div class="cfg-module-head"><span>功能模块</span><span>宏范围</span><span>账号人数</span><span>并发 N</span></div>' + renderModuleRows(draft, card, null) + renderModuleMacroPanel(ui, card) + renderModuleAccountPanel(ui, card) + '</div>' + renderResidentNotesHtml() + renderModuleSummaryBoxes(card, draft);
+        body = '<div class="cfg-section">' + tabs + '<div class="cfg-account-note cfg-custom-banner"><div><span class="cfg-custom-title">自定义分配账号 · ' + fmtCount(totals.accounts) + ' 人</span> ' + chip("每账号仅属 1 个模块", "blue") + '</div><div class="tiny soft">请用各模块“选择账号 ›”手工选择账号，可用搜索、上传或粘贴名单；已在其他模块的账号不可重复选择，账号池合计不超过 ' + limits.maxAccounts + ' 人，0 人表示该模块不启用。</div></div><div class="cfg-section-head cfg-resident-section-head"><span class="cfg-section-title">按模块配置并发与宏</span><span class="tiny soft">账号池 ' + fmtCount(totals.accounts) + ' / ' + limits.maxAccounts + ' 人</span></div><div class="cfg-module-head"><span>功能模块</span><span>宏范围</span><span>账号</span><span>并发 N</span></div>' + renderModuleRows(draft, card, null) + renderModuleMacroPanel(ui, card) + renderModuleAccountPanel(ui, card) + '</div>' + renderResidentNotesHtml() + renderModuleSummaryBoxes(card, draft);
       }
     } else {
       const totals = moduleTotals(draft, "daily");
-      body = '<div class="cfg-section"><div class="cfg-section-head"><span class="cfg-section-title">功能模块</span><span class="tiny soft">' + moduleDefs().length + ' 个模块 · 每账号只归 1 个模块</span></div><div class="cfg-module-head"><span>功能模块</span><span>宏范围</span><span>账号人数</span><span>并发 N</span></div>' + renderModuleRows(draft, card, null) + renderModuleMacroPanel(ui, card) + renderModuleAccountPanel(ui, card) + '</div>' + renderDailyNotesHtml() + renderModuleSummaryBoxes(card, draft) + '<div class="tiny soft cfg-drawer-hint">共 ' + fmtCount(totals.accounts) + ' 人 · 应用前请确认两个合计。</div>';
+      body = '<div class="cfg-section"><div class="cfg-section-head"><span class="cfg-section-title">功能模块</span><span class="tiny soft">' + moduleDefs().length + ' 个模块 · 仅已配置的模块参与模拟</span></div><div class="cfg-module-head"><span>功能模块</span><span>宏</span><span>账号</span><span>并发 N</span></div>' + renderModuleRows(draft, card, null) + renderModuleMacroPanel(ui, card) + renderModuleAccountPanel(ui, card) + '</div>' + renderDailyNotesHtml() + renderProfileNoteHtml() + renderModuleSummaryBoxes(card, draft);
     }
-    const footer = '<div class="drawer-foot"><div class="cfg-footer"><span class="' + (problem ? "cfg-footer-problem" : "tiny soft") + '">' + esc(problem || ("仅作用于" + (isResident ? "常驻" : "日常") + "卡片 · 取消 / Esc 不保存")) + '</span><div class="cfg-footer-actions"><button type="button" class="secondary-btn small-btn" data-action="close-card-config">取消</button><button type="button" class="primary-btn small-btn" data-action="apply-card-config"' + (problem ? " disabled" : "") + '>应用配置</button></div></div></div>';
+    const blankDraft = !(draft.modules || []).some((m) => m && Array.isArray(m.userIds) && m.userIds.length);
+    const footerHint = "仅作用于" + (isResident ? "常驻" : "日常") + "卡片 · 取消 / Esc 不保存";
+    const footer = '<div class="drawer-foot"><div class="cfg-footer"><span class="' + (problem && !blankDraft ? "cfg-footer-problem" : "tiny soft") + '">' + esc(problem && !blankDraft ? problem : footerHint) + '</span><div class="cfg-footer-actions"><button type="button" class="secondary-btn small-btn" data-action="close-card-config">取消</button><button type="button" class="primary-btn small-btn" data-action="apply-card-config"' + (problem ? " disabled" : "") + '>应用配置</button></div></div></div>';
     return '<div class="modal-backdrop drawer-backdrop" data-modal="card-config" role="dialog" aria-modal="true" aria-labelledby="card-config-title"><aside class="drawer-panel card-config-drawer module-drawer">' + header + '<div class="drawer-body cfg-body">' + body + '</div>' + footer + '</aside></div>';
   };
 
@@ -2851,7 +2809,8 @@
   function adjustDraftCount(delta) {
     const ui = state.cardConfigUi; if (!ui.open || !ui.draft) return;
     const max = maxAccountsFor("write");
-    const next = Math.min(max, Math.max(1, Number(ui.draft.count || 1) + delta));
+    const current = Number(ui.draft.count || 0);
+    const next = Math.min(max, Math.max(0, current + delta));
     ui.draft.count = next; render();
   }
   function toggleDraftGroup(key) {
@@ -2942,9 +2901,8 @@
     if (action === "rc-count-dec") { adjustActiveCount(-1); return; }
     if (action === "rc-count-inc") { adjustActiveCount(1); return; }
     if (action === "rc-set-intensity") {
-      const card = state.activeCard; if (card !== "write") return;
       if (!getIntensity(value)) return;
-      state.cardConfig[card].intensity = value; state.intensity = value; saveCardPrefs(); render(); return;
+      window.setIntensity(value); return;
     }
     if (action === "rc-use-daily-sample") { useDailySample(); return; }
     if (action === "rc-start-resident") { requestStartResident(); return; }

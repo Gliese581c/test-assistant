@@ -13,7 +13,7 @@ pnpm install
 pnpm start
 ```
 
-默认 `http://127.0.0.1:8765`；数据在 `.test-assistant/`（已忽略）：`operations.sqlite`、`accounts.local.tsv`、`runtime.local.json`、`artifacts/`。参数：`--port`、`--data-dir`、`--max-browsers`（默认 2，1–64）、`--target-url`（默认 目标系统）、`--allowed-domains`、`--accounts`、`--dwell`、`--login`、`--headed`。标准动作库/画像源可用 `TEST_ASSISTANT_STANDARD_ACTIONS_FILE`、`TEST_ASSISTANT_SIM_PROFILE_FILE` 指定，默认读父目录 `local-data/action-library.json` 与 `profile-sample.xlsx` 04 表。
+默认 `http://127.0.0.1:8765`；数据在 `.test-assistant/`（已忽略）：`operations.sqlite`、`accounts.local.tsv`、`runtime.local.json`、`artifacts/`。参数：`--port`、`--data-dir`、`--max-browsers`（默认 2，1–64）、`--target-url`（默认 目标系统）、`--allowed-domains`、`--accounts`、`--dwell`、`--login`、`--headed`。标准动作库可用 `TEST_ASSISTANT_STANDARD_ACTIONS_FILE` 指定，默认读父目录 `local-data/action-library.json`；画像不读文件，开始只读模拟时按本次参与账号随机分配。
 
 ## 1. 账号与登录
 
@@ -33,8 +33,8 @@ Worker 每账号独立 BrowserContext（Cookie/本地存储/缓存隔离）与 `
 
 - **日常只读活跃**：一次性，默认 32/标准；按功能模块（4 个模块共 161 只读宏，含 6 个待复核，P2 可开关）配置账号与并发；每账号只属一模块，并发 N 只限同时执行（账号可多于 N），账号与 N 合计≤64；步数从模块宏随机抽取后只读访问 目标系统，不提交/导出/修改/LLM。
 - **常驻活跃**：只用已校准 G0/P0/P1 共 50 宏（四模块 16/8/5/21；每模块≥2 宏，P2 不参与）；池 1–64/默认 15，沿用最近日常样本（锁账号/模块归属，超 64 禁用）或自定义。每账号只属一模块且在线，模块 N 合计≤64 只限同时执行；0–60 秒错峰后每账号独立 29–31 分钟随机 1 个模块宏。启动自动匹配在线账号槽（≤64），停止恢复；冷登录闸门≤2、瞬态超时最多重试 1 次；认证/挑战失败或耗尽只暂停该账号，确认短重入恢复。与一次性互斥；暂停保留会话，停止/关闭关闭会话且不自启。
-- **隔离写入实验**：仅本机 `/write-lab` 合成对象，166 个隔离写入宏分 5 类，默认 6 人/轻量；选中后护栏/侧栏/控制条切琥珀隔离写入态，点击“开始写入实验”先显示运行前确认（默认取消、Esc 取消、确认后才建会话）。不连真实目标系统、不自动重试/LLM 自愈，每步回读并写真实双层日志。
-- **策略与报告**：高级设置保留配额/策略/预设；一次性瞬时只读错误按策略重试（≤2）、同宏熔断、验证码/MFA 暂停；每宏写双层日志。报告含覆盖/间隔/并发/成功率/重试/熔断/模板，支持 JSON/CSV 导出；详见 [许可模块并发](docs/module-concurrency.md)。
+- **隔离写入实验**：仅本机 `/write-lab` 合成对象，166 个隔离写入宏分 5 类，需先选择写入宏与账号（无默认预填）；选中后护栏/侧栏/控制条切琥珀隔离写入态，点击“开始写入实验”先显示运行前确认（默认取消、Esc 取消、确认后才建会话）。不连真实目标系统、不自动重试/LLM 自愈，每步回读并写真实双层日志。
+- **策略与报告**：高级设置保留策略/预设；一次性瞬时只读错误按策略重试（≤2）、同宏熔断、验证码/MFA 暂停；每宏写双层日志。报告含覆盖/间隔/并发/成功率/重试/熔断/模板，支持 JSON/CSV 导出；详见 [功能模块并发](docs/module-concurrency.md)。
 
 ## 5. 动作库与运行审计
 
@@ -52,7 +52,7 @@ Worker 每账号独立 BrowserContext（Cookie/本地存储/缓存隔离）与 `
 | `GET /api/standard-actions?q=&nature=&type=&module=&limit=&offset=` | 标准动作库（元数据、facets、分页筛选；`limit` 1–200） |
 | `POST /api/standard-actions/sync` | 从服务器配置的固定 JSON 路径校验并同步标准动作库（新版本校验失败不切换） |
 | `GET /api/atomic-actions?limit=` · `DELETE /api/atomic-actions/{id}` · `POST /api/runs/atomic` | 可执行动作列表/移出、随机组合并运行只读轨迹 |
-| `GET /api/sim/catalog` · `GET /api/sim/runs` · `GET /api/sim/runs/{id}` · `GET /api/sim/runs/{id}/report/export?format=json\|csv` | 轨迹模拟场景/画像/宏目录（动作库数据源）、运行快照与报告导出 |
+| `GET /api/sim/catalog` · `GET /api/sim/runs` · `GET /api/sim/runs/{id}` · `GET /api/sim/runs/{id}/report/export?format=json\|csv` | 轨迹模拟场景/宏目录、账号资格与启动时随机画像、运行快照与报告导出 |
 | `GET /api/sim/runs/{id}/audit` | 只读运行审计：任务概览、参与账号姓名/角色与业务步骤（不含浏览器动作） |
 | `POST /api/sim/runs {scenarioId,intensity,userCount\|userIds,macroIds?,seed?,confirmAll?,confirmWrites?}` · `POST /api/sim/runs/{id}/pause\|resume\|stop\|skip` | 启动一次性只读/隔离写入场景（全量需 confirmAll；写入仅 /write-lab 且需 confirmWrites）；暂停/继续/停止/处理人工验证暂停 |
 | `GET /api/resident/runs` · `/active` · `/{id}` · `/{id}/audit`；`POST /api/resident/runs` · `/{id}/{pause\|resume\|stop}` · `/{id}/accounts/{userId}/resume` | 常驻任务列表/当前快照/只读审计；启动（`accountSource` 为 daily-sample/random/specified，可带 `count`/`userIds`/`dailyRunId`/`macroIds`/`seed`）、暂停/继续/停止与确认恢复账号 |

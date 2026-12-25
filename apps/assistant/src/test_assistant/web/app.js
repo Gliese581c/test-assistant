@@ -1,4 +1,4 @@
-/* 轨迹模拟工作台：G0/P0/P1 只读业务宏、人数分层抽样、节律模板、策略与聚合报告。所有动态文本经过转义后写入 DOM。 */
+/* 轨迹模拟工作台：G0/P0/P1 只读业务宏、节律模板、启动时随机画像、策略与聚合报告。所有动态文本经过转义后写入 DOM。 */
 "use strict";
 
 const ACTIVE_LAYERS = ["常规业务型", "低频间歇型", "高频深度型", "重度批量型", "极低频查询型"];
@@ -245,7 +245,7 @@ function hydrateDefaults() {
 }
 
 function renderLoading() {
-  $("#app").innerHTML = '<div class="loading-panel" role="status" aria-live="polite"><img class="brand-mark" src="/brand-icon.svg" alt=""><strong class="loading-title">正在准备轨迹模拟工作台</strong><span class="loading-sub">读取画像分层、只读业务宏与最近运行…</span><div class="loading-track" aria-hidden="true"><span></span></div></div>';
+  $("#app").innerHTML = '<div class="loading-panel" role="status" aria-live="polite"><img class="brand-mark" src="/brand-icon.svg" alt=""><strong class="loading-title">正在准备轨迹模拟工作台</strong><span class="loading-sub">读取账号、只读业务宏与最近运行…</span><div class="loading-track" aria-hidden="true"><span></span></div></div>';
 }
 function renderFatal(message) {
   $("#app").innerHTML = '<div class="fatal-panel" role="alert"><img class="brand-mark" src="/brand-icon.svg" alt=""><h1>无法读取当前页面</h1><p>' + esc(message) + '</p><div class="fatal-actions"><button type="button" class="primary-btn" data-action="retry-catalog">重试</button><a class="secondary-btn" href="/">返回轨迹模拟</a></div></div>';
@@ -494,26 +494,19 @@ function renderHeader() {
 
 function renderSidebar() {
   const catalog = state.catalog;
-  const profiles = catalog?.profiles || { layers: [], totalAccounts: 0, eligibleCount: 0, matchedAccounts: 0 };
+  const profiles = catalog?.profiles || { layers: [], totalAccounts: 0 };
   const total = Number(profiles.totalAccounts || 0);
-  const layers = profiles.layers || [];
-  const noLog = layers.find((item) => item.id === "无日志（不纳入）")?.count || 0;
-  const rows = layers.map((layer, index) => {
-    const width = total > 0 ? Math.max(2, Math.round(Number(layer.count || 0) / total * 100)) : 0;
-    return '<div class="profile-row"><div class="profile-line">' + dot("dot-" + Math.min(index, 5)) +
-      '<span class="profile-label">' + esc(layer.label) + '</span><span class="profile-count mono">' + fmtCount(layer.count) + '</span></div>' +
-      '<div class="profile-track"><div class="profile-fill" style="width:' + width + '%;background:' + LAYER_COLORS[Math.min(index, 5)] + '"></div></div></div>';
-  }).join("");
-  const errorNote = profiles.sourceError ? '<div class="sidebar-warning">' + esc(profiles.sourceError) + '</div>' : "";
+  const layers = Array.isArray(profiles.layers) ? profiles.layers : [];
+  const layerTags = layers.map((layer) => '<span class="chip neutral">' + esc(layer.label) + '</span>').join("");
   return '<aside class="sidebar">' +
     '<div class="sidebar-top">' +
       '<div class="sidebar-head"><span>模拟范围</span><button type="button" class="sidebar-link link-button" data-action="open-accounts">管理账号</button></div>' +
       '<div class="scope-block"><div class="scope-total"><span class="scope-num">' + fmtCount(total) + '</span><span class="scope-unit">个已授权账号</span></div>' +
-        '<div class="scope-note">可模拟 ' + fmtCount(profiles.eligibleCount) + ' 人 · 无日志 ' + fmtCount(noLog) + ' 人</div>' +
-        '<div class="scope-note soft">已匹配 ' + fmtCount(profiles.matchedAccounts) + ' 人 · 默认只抽小样本</div></div>' +
+        '<div class="scope-note">全部已授权账号均可参与</div></div>' +
       '<div class="divider"></div>' +
-      '<div class="section-label">画像分布 · 初始分配依据</div>' +
-      '<div class="profile-list">' + rows + '</div>' + errorNote +
+      '<div class="section-label">画像 · 启动时随机分配</div>' +
+      '<div class="scope-note soft">开始只读模拟时，为本次参与账号随机分配画像；一次运行内固定，不读取画像文件。</div>' +
+      '<div class="chips profile-layer-tags" aria-label="随机画像类型">' + layerTags + '</div>' +
       '<div class="divider"></div>' +
       '<div class="auth-card">' +
         '<div class="auth-line"><span class="auth-check">✓</span><span class="auth-title">已确认授权：只读范围</span></div>' +
@@ -580,11 +573,11 @@ function renderWorkbench() {
   const range = preset.delayRangeMs || [0, 0];
   const ready = !!(selected && selected.ready) && eligible > 0;
   const estimate = ready ? estimateMs(state.userCount, state.intensity) : 0;
-  const countHint = state.userCount >= eligible && eligible > 0 ? "已选择全部可模拟账号，开始前会要求二次确认" : "默认只抽一部分，不会一次模拟全部账号";
+  const countHint = state.userCount >= eligible && eligible > 0 ? "已选择全部授权账号，开始前会要求二次确认" : "默认只抽一部分，不会一次模拟全部账号";
   return '<div class="intro-row">' +
       '<div class="intro-copy"><div class="eyebrow">' + dot("blue") + '<span>轨迹模拟 · 内置只读场景包</span></div>' +
         '<h1>选一个场景，点开始。</h1>' +
-        '<p class="intro-sub">系统按历史画像分配账号、节律与 G0/P0/P1 只读业务宏。你可以控制本次模拟多少人，不会一次性把全部账号都跑起来。</p></div>' +
+        '<p class="intro-sub">开始只读模拟时，系统会为本次参与账号随机分配画像，再按所选节律执行 G0/P0/P1 只读业务宏。</p></div>' +
       lastHtml +
     '</div>' +
     '<div class="scenario-grid" role="radiogroup" aria-label="模拟场景">' + cards + '</div>' +
@@ -604,11 +597,11 @@ function renderWorkbench() {
     '</div>' +
     '<div class="action-bar"><div class="action-info"><div class="action-title-row"><span class="action-title">' + esc(selected?.title || "未选择场景") + '</span>' + chip(String(state.userCount) + " 人", "blue") + chip(preset.label, "neutral") + chip(selected?.requiresWrite === true ? "隔离写入" : "只读", selected?.requiresWrite === true ? "amber" : "green") + '</div>' +
       (ready
-        ? '<div class="action-line">从 ' + fmtCount(catalog.profiles.totalAccounts) + ' 个授权账号分层抽取 ' + esc(String(state.userCount)) + ' 人：' + esc(quotaText) + '；其余账号不启动会话。</div>' +
+        ? '<div class="action-line">从 ' + fmtCount(catalog.profiles.totalAccounts) + ' 个授权账号中选取 ' + esc(String(state.userCount)) + ' 人；开始只读模拟时随机分配画像，其余账号不启动会话。</div>' +
           (selected?.requiresWrite === true
             ? '<div class="action-line accent">仅加载 ' + esc(String(selected.macroCount)) + ' 个隔离写入宏 · 仅在 /write-lab 合成对象上执行并回读 · 不连接真实目标系统 · 启动需确认 confirmWrites</div>'
             : '<div class="action-line accent">仅加载 ' + esc(String(selected.macroCount)) + ' 个只读业务宏 · 只读访问 目标系统 列表/详情 · 不提交/不导出 · 预计 ' + esc(formatEstimate(estimate)) + '（并发槽 ' + esc(String(catalog.limits.maxBrowsers)) + '）</div>')
-        : '<div class="action-line warning">' + esc(selected?.unavailableReason || catalog.profiles.sourceError || "当前没有可启动的只读场景。") + '</div>') +
+        : '<div class="action-line warning">' + esc(selected?.unavailableReason || "当前没有可启动的只读场景。") + '</div>') +
     '</div><div class="btn-col"><button type="button" class="primary-btn big" data-action="start-run" aria-keyshortcuts="Control+Enter" aria-busy="' + (state.busy ? 'true' : 'false') + '" ' + (!ready || state.busy ? 'disabled' : '') + '>' + (state.busy ? '正在创建…' : (selected?.requiresWrite === true ? '▶ 开始隔离写入演练' : '▶ 开始只读模拟')) + '</button><span class="tiny soft kbd-hint"><kbd>Ctrl</kbd> + <kbd>Enter</kbd> 开始 · ' + (selected?.requiresWrite === true ? '合成对象写入' : '只读') + '</span></div></div>' +
     '<div class="safety-line"><div class="safety-items">' +
       (selected?.requiresWrite === true
@@ -710,7 +703,7 @@ function renderRunning() {
         '<div class="tiny soft">轨迹模板：' + esc(templateSummary(metrics)) + '。当前启用 G0/P0/P1 + P2 只读业务宏；写入类仅本机 /write-lab 合成对象实验室经确认启用，导出/副作用不加载。</div></section>' +
     '</div>' +
     '<div class="lower-grid">' +
-      '<section class="card progress-card"><div class="card-head"><div class="card-title">账号进度与护栏</div><div class="card-sub">从 ' + fmtCount(catalog.profiles.totalAccounts) + ' 个授权账号分层抽取 ' + esc(String(snapshot.userCount)) + ' 人 · 不显示员工姓名</div></div>' +
+      '<section class="card progress-card"><div class="card-head"><div class="card-title">账号进度与护栏</div><div class="card-sub">本次参与 ' + esc(String(snapshot.userCount)) + ' 人 · 启动时随机分配画像 · 不显示员工姓名</div></div>' +
         '<div class="status-grid">' +
           '<div class="status-mini"><div class="status-mini-label">' + dot("blue") + '运行中</div><div class="status-mini-val blue">' + fmtCount(metrics.activeUsers) + '</div></div>' +
           '<div class="status-mini"><div class="status-mini-label">' + dot("gray") + '排队中</div><div class="status-mini-val">' + fmtCount(metrics.queuedUsers) + '</div></div>' +
@@ -743,20 +736,20 @@ function renderReport() {
   const maxMacroAttempts = Math.max(1, ...macroRows.map((row) => Number(row.attempts) || 0));
   const macroHtml = macroRows.map((row) => '<div class="bar-row"><div class="bar-head"><span>' + esc(row.title) + '</span><span class="mono">' + fmtCount(row.completed) + (row.failed ? ' <span class="failed-inline">/ 失败 ' + row.failed + '</span>' : '') + '</span></div><div class="track"><div class="fill" style="width:' + Math.max(2, Math.round((row.completed || 0) / maxMacroAttempts * 100)) + '%"></div></div></div>').join("");
   const profileRows = snapshot.profileRows || [];
-  const profileHtml = profileRows.length ? '<div class="table-head profile-row-grid"><span>画像分层</span><span>抽样人数 / 成功</span><span>真实操作</span><span>覆盖率</span></div>' + profileRows.map((row) =>
+  const profileHtml = profileRows.length ? '<div class="table-head profile-row-grid"><span>随机画像</span><span>参与人数 / 成功</span><span>真实操作</span><span>覆盖率</span></div>' + profileRows.map((row) =>
     '<div class="profile-row-grid"><span class="profile-name-cell">' + dot("blue") + esc(row.layer) + '</span><span>' + esc(String(row.planned)) + ' / ' + esc(String(row.succeeded)) + '</span><span class="mono">' + fmtCount(row.completedSteps) + '</span><span class="success-text">' + esc(formatPercent(row.successRatePct)) + '</span></div>').join("") : '<div class="empty-note">没有画像样本数据</div>';
   const attentionHtml = (snapshot.attention || []).map((item) => '<div class="attention-row">' + dot(item.tone === "amber" ? "amber" : "green") + '<span class="' + (item.tone === "amber" ? "amber-text strong" : "muted-text") + '">' + esc(item.text) + '</span></div>').join("");
   const exportMenu = state.exportOpen ? '<div class="export-menu" id="export-menu" role="menu"><a href="/api/sim/runs/' + encodeURIComponent(snapshot.id) + '/report/export?format=json" download role="menuitem">导出 JSON 快照</a><a href="/api/sim/runs/' + encodeURIComponent(snapshot.id) + '/report/export?format=csv" download role="menuitem">导出 CSV 汇总</a></div>' : "";
   const metaLine = '开始 ' + esc(formatWhen(snapshot.startedAt || snapshot.createdAt)) + (snapshot.finishedAt ? ' → ' + esc(formatTimeShort(snapshot.finishedAt)) : '') + ' · 用时 ' + esc(formatDuration(snapshot.elapsedMs)) + ' · 种子 ' + esc(String(snapshot.seed)) + ' · ' + esc(snapshot.id);
   return '<div class="page-top"><div class="page-title-block"><div class="eyebrow ' + (ok ? "green" : "amber") + '">' + dot(ok ? "green" : "amber") + '<span>模拟对齐报告 · ' + esc(statusText(status)) + '</span></div>' +
-      '<div class="page-title-row"><h1>' + esc(snapshot.scenarioTitle || snapshot.title) + ' · 模拟' + esc(statusText(status)) + '</h1>' + chip(statusText(status), statusChipKind(status)) + chip("分层抽样 " + snapshot.userCount + " 人", "blue") + '</div>' +
+      '<div class="page-title-row"><h1>' + esc(snapshot.scenarioTitle || snapshot.title) + ' · 模拟' + esc(statusText(status)) + '</h1>' + chip(statusText(status), statusChipKind(status)) + chip("随机画像 " + snapshot.userCount + " 人", "blue") + '</div>' +
       '<div class="tiny soft">' + metaLine + '</div></div>' +
       '<div class="top-actions"><button type="button" class="secondary-btn" data-action="back-workbench">← 返回工作台</button>' +
         '<div class="export-wrap"><button type="button" class="secondary-btn" data-action="toggle-export" aria-haspopup="menu" aria-expanded="' + (state.exportOpen ? 'true' : 'false') + '" aria-controls="export-menu">⇩ 导出报告</button>' + exportMenu + '</div>' +
         '<button type="button" class="primary-btn" data-action="repeat-run" ' + (state.busy ? 'disabled' : '') + '>↻ 再次运行</button></div></div>' +
     '<div class="insight-banner ' + (ok ? "green" : "amber") + '"><span class="insight-icon">' + (ok ? '✓' : '!') + '</span><div class="insight-copy"><div class="insight-title">' + bannerTitle + '</div><div class="insight-text">' + esc(bannerText) + '</div></div>' + chip("只读 · 0 写入", "green") + '</div>' +
     '<div class="kpi-grid report-kpis">' +
-      '<div class="kpi-card"><div class="kpi-label">账号覆盖</div><div class="kpi-value-row"><span class="kpi-value blue">' + esc(String(metrics.succeededUsers)) + ' / ' + esc(String(metrics.selectedUsers)) + '</span></div><div class="kpi-sub">' + dot("blue") + '分层抽样样本产生真实只读操作</div></div>' +
+      '<div class="kpi-card"><div class="kpi-label">账号覆盖</div><div class="kpi-value-row"><span class="kpi-value blue">' + esc(String(metrics.succeededUsers)) + ' / ' + esc(String(metrics.selectedUsers)) + '</span></div><div class="kpi-sub">' + dot("blue") + '本次参与账号产生真实只读操作</div></div>' +
       '<div class="kpi-card"><div class="kpi-label">真实只读操作</div><div class="kpi-value-row"><span class="kpi-value">' + fmtCount(metrics.completedSteps) + '</span><span class="kpi-suffix">次成功 / 计划 ' + fmtCount(metrics.plannedSteps) + '</span></div><div class="kpi-sub">' + dot("blue") + '失败 ' + fmtCount(metrics.failedSteps) + ' · 仅只读业务宏</div></div>' +
       '<div class="kpi-card"><div class="kpi-label">整体成功率</div><div class="kpi-value-row"><span class="kpi-value green">' + (metrics.attemptedSteps > 0 ? esc(formatPercent(metrics.successRatePct)) : '—') + '</span></div><div class="kpi-sub">' + dot(metrics.failedSteps > 0 ? "amber" : "green") + '失败 ' + fmtCount(metrics.failedSteps) + ' · 重试 ' + fmtCount(metrics.retryCount) + ' · 熔断 ' + fmtCount(metrics.circuitOpened) + '</div></div>' +
       '<div class="kpi-card"><div class="kpi-label">节律对齐 · P50 间隔</div><div class="kpi-value-row"><span class="kpi-value">' + esc(formatMs(metrics.intervalP50Ms)) + '</span></div><div class="kpi-sub">' + dot("blue") + '调研基线 2.0 秒（G0/P0/P1 只读业务宏）</div></div>' +
@@ -773,9 +766,9 @@ function renderReport() {
         '<div class="tiny soft">只读宏通过 目标系统 列表/详情页面只读查询，不点击保存/提交/新建/编辑/删除/导出/下发；P2 为模块级路由探查；写入类仅隔离合成对象实验室；模板：' + esc(templateSummary(metrics)) + '；真实业务写入/导出/副作用不加载。</div></section>' +
     '</div>' +
     '<div class="lower-grid">' +
-      '<section class="card profile-card"><div class="card-head"><div class="card-title">画像覆盖与抽样</div><div class="card-sub">从 ' + fmtCount(state.catalog?.profiles?.totalAccounts || snapshot.eligibleCount) + ' 个授权账号抽取 ' + esc(String(snapshot.userCount)) + ' 人 · 无员工姓名</div></div><div class="profile-table">' + profileHtml + '</div></section>' +
+      '<section class="card profile-card"><div class="card-head"><div class="card-title">本次随机画像分布</div><div class="card-sub">本次参与 ' + esc(String(snapshot.userCount)) + ' 人 · 启动时随机分配 · 无员工姓名</div></div><div class="profile-table">' + profileHtml + '</div></section>' +
       '<section class="card attention-card"><div class="card-head"><div class="card-title">需要关注与安全</div>' + chip(ok ? "只读护栏正常" : "请复核", ok ? "green" : "amber") + '</div>' +
-        '<div class="attention-list">' + attentionHtml + '</div><div class="divider"></div><div class="tiny soft">报告仅展示聚合指标与画像分层，不包含员工姓名、对象 ID 或页面内容。当前为 G0/P0/P1 只读业务宏试点，以 目标系统 页面只读查询实现；历史基线仅作对照。</div></section>' +
+        '<div class="attention-list">' + attentionHtml + '</div><div class="divider"></div><div class="tiny soft">报告仅展示聚合指标与本次随机画像分布，不包含员工姓名、对象 ID 或页面内容。当前为 G0/P0/P1 只读业务宏试点，以 目标系统 页面只读查询实现；历史基线仅作对照。</div></section>' +
     '</div>';
 }
 
@@ -835,7 +828,7 @@ function renderAdvanced() {
       '<div class="advanced-right">' +
         '<section class="card adv-card"><div class="card-head"><div class="card-title">节律、并发与模拟用户</div>' + chip(preset.label + "档", "blue") + '</div>' +
           '<div class="form-block"><div class="form-row"><div class="form-label-row"><span class="strip-title">模拟用户数</span>' + chip("分层抽样", "blue") + '</div><div class="count-row"><button type="button" class="step-btn" data-action="count-dec" aria-label="减少模拟用户数">−</button><label class="count-box"><input id="advanced-count-input" type="number" min="1" max="' + eligible + '" step="1" value="' + esc(String(state.userCount)) + '" aria-label="模拟用户数（人）"><span>人</span></label><button type="button" class="step-btn" data-action="count-inc" aria-label="增加模拟用户数">+</button><span class="count-max">/ ' + fmtCount(eligible) + ' 可模拟</span></div></div>' +
-            '<div class="tiny soft">不会一次性模拟全部账号；按画像分层无放回抽样。当前选择 ' + esc(String(state.userCount)) + ' 人。</div>' +
+            '<div class="tiny soft">不会一次性模拟全部账号；开始只读模拟时随机分配画像。当前选择 ' + esc(String(state.userCount)) + ' 人。</div>' +
             '<div class="form-row"><span class="strip-title">分层配额' + (state.quotaOverrides ? " · 自定义" : " · 自动") + '</span><button type="button" class="link-btn" data-action="reset-quotas">↺ 使用自动配额</button></div>' +
             '<div class="quota-edit-grid">' + quotaFields + '</div>' +
             '<div class="tiny ' + (quotaSum === state.userCount ? 'soft' : 'amber-text') + '">配额合计 ' + esc(String(quotaSum)) + ' / ' + esc(String(state.userCount)) + (quotaSum === state.userCount ? "" : "（必须相等才能应用/启动）") + '</div></div>' +
@@ -918,7 +911,7 @@ function renderRunConfirmModal() {
   const preset = getIntensity(request.intensity);
   const quotas = ACTIVE_LAYERS.filter((layer) => Number(request.quotas?.[layer] || 0) > 0).map((layer) => layer.replace("型", "") + " " + request.quotas[layer]).join(" · ");
   return '<div class="modal-backdrop" data-modal="run-confirm" role="dialog" aria-modal="true" aria-labelledby="run-confirm-title"><div class="modal-card confirm-card">' +
-    '<div class="modal-head"><div class="modal-head-left"><span class="modal-icon">!</span><div><div class="modal-eyebrow">' + (isWrite ? "隔离写入演练 · 运行前确认" : "全量样本 · 运行前确认") + '</div><div class="modal-title" id="run-confirm-title">' + (isWrite ? "确认执行本机合成对象写入演练？" : "确认模拟全部可模拟账号？") + '</div><div class="tiny soft">' + (isWrite ? "仅在本地 /write-lab 合成对象上执行新增/修改/修订/检出检入/删除并回读；不连接真实目标系统 或下游，不操作真实业务数据。" : "全量不是默认小样本，会覆盖所有可模拟账号；不会启动无画像或未授权账号。") + '</div></div></div>' + chip(isWrite ? "隔离" : "全量", "amber") + '</div>' +
+    '<div class="modal-head"><div class="modal-head-left"><span class="modal-icon">!</span><div><div class="modal-eyebrow">' + (isWrite ? "隔离写入演练 · 运行前确认" : "全量样本 · 运行前确认") + '</div><div class="modal-title" id="run-confirm-title">' + (isWrite ? "确认执行本机合成对象写入演练？" : "确认模拟全部授权账号？") + '</div><div class="tiny soft">' + (isWrite ? "仅在本地 /write-lab 合成对象上执行新增/修改/修订/检出检入/删除并回读；不连接真实目标系统 或下游，不操作真实业务数据。" : "全量不是默认小样本，会覆盖所有可模拟账号；只使用已授权账号。") + '</div></div></div>' + chip(isWrite ? "隔离" : "全量", "amber") + '</div>' +
     '<div class="modal-detail-box"><div class="detail-row"><span class="detail-key">模拟场景</span><span class="detail-val">' + esc(scenario?.title || request.scenarioId) + ' · ' + esc(preset?.label || request.intensity) + ' · seed ' + esc(String(request.seed)) + '</span></div>' +
     '<div class="detail-row"><span class="detail-key">账号范围</span><span class="detail-val">全部 ' + fmtCount(eligibleCount()) + ' 个可模拟账号（分层抽样配额合计 ' + fmtCount(request.userCount) + '）</span></div>' +
     '<div class="detail-row"><span class="detail-key">分层配额</span><span class="detail-val">' + esc(quotas || "按当前自动配额") + '</span></div>' +

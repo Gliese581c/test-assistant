@@ -3,7 +3,7 @@
 ## 环境
 
 - Node.js ≥ 24、pnpm 11、Python ≥ 3.11；本机 Chrome/Edge 或 `TEST_ASSISTANT_CHROME_PATH`。
-- 运行数据默认在 `.test-assistant/`（已忽略）：`operations.sqlite`、`accounts.local.tsv`、可选 `runtime.local.json`（并发设置）、`artifacts/session-N/`。标准动作源默认 `../local-data/action-library.json`（`TEST_ASSISTANT_STANDARD_ACTIONS_FILE`）；画像源默认 `../local-data/profile-sample.xlsx`（`TEST_ASSISTANT_SIM_PROFILE_FILE`，也支持 JSON 映射或 `{"profiles":{账号:分层}}`）。源缺失/损坏只记录错误，不阻止启动。根 `/` 是轨迹模拟工作台，`/actions` 只读业务宏动作库，`/audit` 运行审计；旧 `/console*` 308 → `/`，旧控制台前端已删除。
+- 运行数据默认在 `.test-assistant/`（已忽略）：`operations.sqlite`、`accounts.local.tsv`、可选 `runtime.local.json`（并发设置）、`artifacts/session-N/`。标准动作源默认 `../local-data/action-library.json`（`TEST_ASSISTANT_STANDARD_ACTIONS_FILE`）；画像不读取文件；开始只读模拟时按 seed 为本次参与账号随机分配五类画像并随本次运行固定。根 `/` 是轨迹模拟工作台，`/actions` 只读业务宏动作库，`/audit` 运行审计；旧 `/console*` 308 → `/`，旧控制台前端已删除。
 - 本机控制台只允许 `127.0.0.1`、`localhost` 或 `::1`。
 
 ## 启动

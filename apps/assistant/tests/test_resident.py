@@ -55,7 +55,7 @@ def test_resident_module_payload_validation_and_defaults(tmp_path: Path, monkeyp
             {**good, "modules": [{**base_item, "macroIds": [CAL["module_a"][0], "ACT-0015"]}]},
             {**good, "modules": [{**base_item, "userIds": []}]},
             {**good, "modules": [{**base_item, "userIds": ["alice", "alice"]}]},
-            {**good, "modules": [{**base_item, "userIds": ["alice", "frank"]}]},
+            {**good, "modules": [{**base_item, "userIds": ["alice", "ghost"]}]},
             {**good, "modules": [{**base_item, "userIds": ["alice", "nobody"]}]},
             {**good, "modules": [{**base_item, "userIds": ["alice"], "concurrency": True}]},
             {**good, "modules": [{**base_item, "userIds": ["alice"], "concurrency": 0}]},

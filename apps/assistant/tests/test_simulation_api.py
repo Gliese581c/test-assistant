@@ -112,22 +112,13 @@ def wait_for(predicate, timeout: float = 8.0, interval: float = 0.04):
     raise AssertionError(f"condition not met; last={last!r}")
 
 
-def _profiles_file(tmp_path: Path) -> Path:
-    path = tmp_path / "profiles.json"
-    path.write_text(json.dumps({
-        "alice": "常规业务型", "bob": "常规业务型", "carol": "低频间歇型",
-        "dave": "高频深度型", "erin": "重度批量型", "frank": "无日志（不纳入）",
-    }, ensure_ascii=False), encoding="utf-8")
-    return path
-
-
 def start_sim_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **kwargs):
     monkeypatch.delenv("TEST_ASSISTANT_MAX_BROWSERS", raising=False)
     monkeypatch.setattr(server_module, "WorkerClient", SimFakeWorker)
     options = {
         "repo_root": tmp_path, "data_dir": tmp_path / "data", "port": 0, "dwell": "off",
         "target_url": "http://127.0.0.1:8765/demo/expense", "login": "off",
-        "simulation_profiles_file": _profiles_file(tmp_path), "max_browsers": 3,
+        "max_browsers": 3,
     }
     options.update(kwargs)
     settings = Settings.create(**options)
@@ -152,12 +143,13 @@ def test_simulation_catalog_sampling_run_report_and_export(tmp_path: Path, monke
         status, catalog = api(base, "GET", "/api/sim/catalog")
         assert status == 200
         profiles = catalog["profiles"]
-        assert profiles["totalAccounts"] == 6 and profiles["eligibleCount"] == 5 and profiles["matchedAccounts"] == 6
-        assert {row["id"]: row["count"] for row in profiles["layers"]}["无日志（不纳入）"] == 1
+        assert profiles["totalAccounts"] == 6 and profiles["eligibleCount"] == 6 and profiles["randomAtStart"] is True
+        assert [row["label"] for row in profiles["layers"]] == ["常规业务型", "低频间歇型", "高频深度型", "重度批量型", "极低频查询型"]
+        assert "eligibleLayers" not in profiles and "sourceError" not in profiles and "matchedAccounts" not in profiles
         assert "alice" not in json.dumps(catalog, ensure_ascii=False)
         scenarios = {item["id"]: item for item in catalog["scenarios"]}
         assert set(scenarios) == {"daily-readonly", "highfreq-read", "light-longtail", "p2-longtail-readonly", "write-isolated"}
-        assert scenarios["daily-readonly"]["ready"] is True and scenarios["daily-readonly"]["recommendedUsers"] == 5
+        assert scenarios["daily-readonly"]["ready"] is True and scenarios["daily-readonly"]["recommendedUsers"] == 6
         assert scenarios["daily-readonly"]["macroCount"] == 161 and scenarios["daily-readonly"]["ready"] is True
         assert scenarios["light-longtail"]["macroCount"] == 5
         assert scenarios["highfreq-read"]["ready"] is True and scenarios["highfreq-read"]["macroCount"] == 50
@@ -177,7 +169,7 @@ def test_simulation_catalog_sampling_run_report_and_export(tmp_path: Path, monke
         for bad_count in (0, -1, 6, 1.5, True, "3"):
             code, error = api(base, "POST", "/api/sim/runs", {"scenarioId": "daily-readonly", "userCount": bad_count, "intensity": "standard"})
             assert code == 400 and error["error"]["code"] == "INVALID_SIMULATION", (bad_count, code, error)
-        code, full = api(base, "POST", "/api/sim/runs", {"scenarioId": "daily-readonly", "userCount": 5, "intensity": "standard", "seed": 1})
+        code, full = api(base, "POST", "/api/sim/runs", {"scenarioId": "daily-readonly", "userCount": 6, "intensity": "standard", "seed": 1})
         assert code == 400 and "二次确认" in full["error"]["message"]
         code, refused = api(base, "POST", "/api/sim/runs", {"scenarioId": "unknown-scenario", "userCount": 2, "intensity": "standard"})
         assert code == 400 and "INVALID_SIMULATION" == refused["error"]["code"]
@@ -185,7 +177,7 @@ def test_simulation_catalog_sampling_run_report_and_export(tmp_path: Path, monke
         code, started = api(base, "POST", "/api/sim/runs", {"scenarioId": "daily-readonly", "userCount": 3, "intensity": "standard", "seed": 42})
         assert code == 202, started
         sim_id = started["id"]
-        assert started["userCount"] == 3 and started["eligibleCount"] == 5 and sim_id.startswith("sim-")
+        assert started["userCount"] == 3 and started["eligibleCount"] == 6 and sim_id.startswith("sim-")
         snapshot = wait_for(lambda: (lambda item: item if item["status"] in {"completed", "failed", "stopped"} else None)(api(base, "GET", "/api/sim/runs/" + sim_id)[1]))
         assert snapshot["status"] == "completed" and snapshot["metrics"]["selectedUsers"] == 3
         metrics = snapshot["metrics"]
@@ -200,7 +192,8 @@ def test_simulation_catalog_sampling_run_report_and_export(tmp_path: Path, monke
         raw = app.store.get_simulation(sim_id)
         assert raw is not None and len(raw["users"]) == 3 and all(row["status"] == "completed" for row in raw["users"])
         selected_users = {row["user_id"] for row in raw["users"]}
-        assert "frank" not in selected_users
+        assert selected_users <= {"alice", "bob", "carol", "dave", "erin", "frank"}
+        assert started["config"]["profileSource"] == "random-at-start"
         for row in raw["users"]:
             detail = app.store.get_run_detail(row["run_id"])
             assert detail is not None and detail["status"] == "completed" and detail["actions"]
@@ -319,38 +312,39 @@ def test_simulation_policy_presets_quotas_retry_and_circuit(tmp_path: Path, monk
 
         code, created = api(base, "POST", "/api/sim/presets", {
             "name": "三点小样本", "scenarioId": "daily-readonly", "intensity": "standard",
-            "userCount": 3, "seed": 42, "quotas": {"常规业务型": 2, "低频间歇型": 1},
+            "userCount": 3, "seed": 42,
         })
         assert code == 201 and created["preset"]["userCount"] == 3
-        assert created["preset"]["quotas"]["常规业务型"] == 2 and created["preset"]["quotas"]["低频间歇型"] == 1
-        assert sum(created["preset"]["quotas"].values()) == 3 and len(created["presets"]) == 1
+        assert sum(created["preset"]["quotas"].values()) == 0 and len(created["presets"]) == 1
         preset_id = created["preset"]["id"]
         for bad_payload in (
-            {"name": "错误配额", "scenarioId": "daily-readonly", "intensity": "standard", "userCount": 3, "seed": 1, "quotas": {"常规业务型": 1}},
-            {"name": "错误层级", "scenarioId": "daily-readonly", "intensity": "standard", "userCount": 3, "seed": 1, "quotas": {"无日志（不纳入）": 3}},
             {"name": "", "scenarioId": "daily-readonly", "intensity": "standard", "userCount": 3, "seed": 1},
+            {"name": "零人", "scenarioId": "daily-readonly", "intensity": "standard", "userCount": 0, "seed": 1},
         ):
             status, error = api(base, "POST", "/api/sim/presets", bad_payload)
             assert status == 400 and error["error"]["code"] == "INVALID_SIM_PRESET"
         code, after_delete = api(base, "DELETE", "/api/sim/presets/" + preset_id)
         assert code == 200 and after_delete["presets"] == []
 
-        # explicit layer quotas drive the sampler; light = 3 steps each
+        # random profile assignment happens for the accounts of this run; light = 3 steps each
         code, started = api(base, "POST", "/api/sim/runs", {
             "scenarioId": "daily-readonly", "intensity": "light", "userCount": 2, "seed": 9,
-            "quotas": {"常规业务型": 1, "高频深度型": 1},
         })
         assert code == 202, started
-        quota_run_id = started["id"]
-        quota_final = wait_for(lambda: (lambda item: item if item["status"] in {"completed", "failed", "stopped"} else None)(api(base, "GET", "/api/sim/runs/" + quota_run_id)[1]))
-        assert quota_final["status"] == "completed" and quota_final["metrics"]["completedSteps"] == 6
-        quota_raw = app.store.get_simulation(quota_run_id)
-        assert sorted(row["layer"] for row in quota_raw["users"]) == ["常规业务型", "高频深度型"]
-        bad_count, bad_quota = api(base, "POST", "/api/sim/runs", {
-            "scenarioId": "daily-readonly", "intensity": "light", "userCount": 3, "seed": 9,
-            "quotas": {"常规业务型": 1, "高频深度型": 1},
-        })
-        assert bad_count == 400 and "配额之和" in bad_quota["error"]["message"]
+        layer_run_id = started["id"]
+        layer_final = wait_for(lambda: (lambda item: item if item["status"] in {"completed", "failed", "stopped"} else None)(api(base, "GET", "/api/sim/runs/" + layer_run_id)[1]))
+        assert layer_final["status"] == "completed" and layer_final["metrics"]["completedSteps"] == 6
+        layer_raw = app.store.get_simulation(layer_run_id)
+        layers = [row["layer"] for row in layer_raw["users"]]
+        assert len(layers) == 2 and set(layers) <= {"常规业务型", "低频间歇型", "高频深度型", "重度批量型", "极低频查询型"}
+        layer_config = json.loads(layer_raw["run"]["config_json"])
+        assert layer_config["profileSource"] == "random-at-start" and sum(layer_config["quotas"].values()) == 2
+        assert sum(row["planned"] for row in layer_final["profileRows"]) == 2
+        same_seed = api(base, "POST", "/api/sim/runs", {"scenarioId": "daily-readonly", "intensity": "light", "userCount": 2, "seed": 9})[1]
+        same_seed_done = wait_for(lambda: (lambda item: item if item["status"] in {"completed", "failed", "stopped"} else None)(api(base, "GET", "/api/sim/runs/" + same_seed["id"])[1]))
+        same_seed_raw = app.store.get_simulation(same_seed["id"])
+        assert {(row["user_id"], row["layer"]) for row in layer_raw["users"]} == {(row["user_id"], row["layer"]) for row in same_seed_raw["users"]}
+        assert same_seed_done["status"] == "completed"
 
         # transient failure is retried once, then succeeds; only attempts metadata increments retryCount
         worker.fail_transient_count = 1
@@ -383,15 +377,22 @@ def test_simulation_policy_presets_quotas_retry_and_circuit(tmp_path: Path, monk
         stop_sim_server(server, app)
 
 
-def test_simulation_missing_profile_source_blocks_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    server, app = start_sim_server(tmp_path, monkeypatch, simulation_profiles_file=tmp_path / "missing.xlsx")
+def test_simulation_without_profile_file_still_starts_with_random_layers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    server, app = start_sim_server(tmp_path, monkeypatch)
     base = app.base_url
     try:
+        assert not list(tmp_path.glob("profile*"))
         status, catalog = api(base, "GET", "/api/sim/catalog")
-        assert status == 200 and catalog["profiles"]["eligibleCount"] == 0
-        assert catalog["profiles"]["sourceError"] and all(not item["ready"] for item in catalog["scenarios"])
-        code, error = api(base, "POST", "/api/sim/runs", {"scenarioId": "daily-readonly", "userCount": 1, "intensity": "light"})
-        assert code == 400 and "画像" in error["error"]["message"]
+        assert status == 200 and catalog["profiles"]["totalAccounts"] == 6 and catalog["profiles"]["eligibleCount"] == 6
+        assert "sourceError" not in catalog["profiles"] and all(item["ready"] for item in catalog["scenarios"])
+        accounts = api(base, "GET", "/api/accounts")[1]["accounts"]
+        assert all(item["eligible"] is True for item in accounts)
+        code, started = api(base, "POST", "/api/sim/runs", {"scenarioId": "daily-readonly", "userCount": 2, "intensity": "light", "seed": 5})
+        assert code == 202, started
+        done = wait_for(lambda: (lambda item: item if item["status"] in {"completed", "failed", "stopped"} else None)(api(base, "GET", "/api/sim/runs/" + started["id"])[1]))
+        assert done["status"] == "completed"
+        raw = app.store.get_simulation(started["id"])
+        assert all(row["layer"] in {"常规业务型", "低频间歇型", "高频深度型", "重度批量型", "极低频查询型"} for row in raw["users"])
     finally:
         stop_sim_server(server, app)
 
@@ -567,8 +568,8 @@ def test_simulation_macro_subset_and_specified_accounts(tmp_path: Path, monkeypa
         for bad_ids, keyword in [(["ACT-NOPE"], "未备案"), (["ACT-0001", "ACT-0001"], "重复"), ([], "非空")]:
             code, error = api(base, "POST", "/api/sim/runs", {"scenarioId": "daily-readonly", "userIds": ["alice"], "macroIds": bad_ids})
             assert code == 400 and keyword in error["error"]["message"], (bad_ids, code, error)
-        code, error = api(base, "POST", "/api/sim/runs", {"scenarioId": "daily-readonly", "userIds": ["frank"], "macroIds": ["ACT-0001"]})
-        assert code == 400 and "不可模拟" in error["error"]["message"]
+        code, error = api(base, "POST", "/api/sim/runs", {"scenarioId": "daily-readonly", "userIds": ["ghost"], "macroIds": ["ACT-0001"]})
+        assert code == 400 and "未授权" in error["error"]["message"]
         code, error = api(base, "POST", "/api/sim/runs", {"scenarioId": "daily-readonly", "userIds": ["alice", "alice"], "macroIds": ["ACT-0001"]})
         assert code == 400 and "重复" in error["error"]["message"]
 
@@ -605,7 +606,7 @@ def test_resident_scheduler_lifecycle_audit_and_daily_sample_reuse(tmp_path: Pat
         assert code == 400 and "至少选择 2" in error["error"]["message"]
         code, error = api(base, "POST", "/api/resident/runs", {"accountSource": "random", "count": 65})
         assert code == 400 and "1–64" in error["error"]["message"]
-        code, error = api(base, "POST", "/api/resident/runs", {"accountSource": "random", "count": 6})
+        code, error = api(base, "POST", "/api/resident/runs", {"accountSource": "random", "count": 7})
         assert code == 400 and "不能超过" in error["error"]["message"]
 
         app.worker.challenge_on_ax = True

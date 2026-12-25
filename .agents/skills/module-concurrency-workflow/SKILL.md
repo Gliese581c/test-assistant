@@ -1,9 +1,9 @@
 ---
 name: module-concurrency-workflow
-description: 在 test-assistant 中按业务许可模块改造日常/常驻并发与轮播，或处理内置 headless-shell、冷登录超时与并发公平性时使用。包含已实测的模块口径、并发不变量、常见缺陷和验收清单。
+description: 在 test-assistant 中按业务功能模块改造日常/常驻并发与轮播，或处理内置 headless-shell、冷登录超时与并发公平性时使用。包含已实测的模块口径、并发不变量、常见缺陷和验收清单。
 ---
 
-# 许可模块并发与常驻轮播交付流程
+# 功能模块并发与常驻轮播交付流程
 
 ## 何时使用
 

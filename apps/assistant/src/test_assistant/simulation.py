@@ -38,9 +38,13 @@ from .store import Store, now_iso
 LOGGER = logging.getLogger("test_assistant.simulation")
 
 ACTIVE_LAYERS: tuple[str, ...] = ("常规业务型", "低频间歇型", "高频深度型", "重度批量型", "极低频查询型")
-NO_LOG_LAYER = "无日志（不纳入）"
-LAYER_ORDER: tuple[str, ...] = (*ACTIVE_LAYERS, NO_LOG_LAYER)
 MANUAL_CHALLENGE_RE = re.compile(r"验证码|MFA|captcha|challenge|两步验证|双因素", re.IGNORECASE)
+
+
+def random_profile_layers(user_ids: list[str], rng: random.Random) -> dict[str, str]:
+    """Assign each participating account a fresh profile layer for one run."""
+    return {uid: rng.choice(ACTIVE_LAYERS) for uid in sorted(set(user_ids))}
+
 
 def _read_detail_macro(action_id: str, list_path: str, tab: str | None = None) -> str:
     tab_code = ""
@@ -367,17 +371,6 @@ class _Control:
     heal_in_progress: set[str] = field(default_factory=set)
 
 
-def _normalize_layer(raw: Any) -> str:
-    value = str(raw or "").strip()
-    if value in ACTIVE_LAYERS or value == NO_LOG_LAYER:
-        return value
-    if value.startswith("极低频"):
-        return "极低频查询型"
-    if value.startswith("无日志"):
-        return NO_LOG_LAYER
-    return NO_LOG_LAYER
-
-
 def _parse_iso(value: Any) -> datetime | None:
     if not isinstance(value, str) or not value:
         return None
@@ -414,27 +407,6 @@ def _percentile(values: list[int], fraction: float) -> int:
     return round(ordered[lower] + (ordered[upper] - ordered[lower]) * (position - lower))
 
 
-def _largest_remainder(layer_counts: dict[str, int], requested: int) -> dict[str, int]:
-    total = sum(layer_counts.values())
-    if total <= 0 or requested <= 0:
-        return {layer: 0 for layer in ACTIVE_LAYERS}
-    quotas: dict[str, int] = {}
-    remainders: list[tuple[float, int, str]] = []
-    for index, layer in enumerate(ACTIVE_LAYERS):
-        count = layer_counts.get(layer, 0)
-        exact = requested * count / total
-        base = min(count, int(math.floor(exact)))
-        quotas[layer] = base
-        remainders.append((exact - base, -index, layer))
-    remaining = requested - sum(quotas.values())
-    for _, _, layer in sorted(remainders, reverse=True):
-        if remaining <= 0:
-            break
-        if quotas[layer] < layer_counts.get(layer, 0):
-            quotas[layer] += 1
-            remaining -= 1
-    return quotas
-
 
 def _public_scenario(spec: dict[str, Any]) -> dict[str, Any]:
     macros = [ALL_MACRO_BY_ID[macro_id] for macro_id in spec["macros"]]
@@ -458,7 +430,6 @@ class SimulationService:
         self.write_lab_url = ""
         self._controls: dict[str, _Control] = {}
         self._lock = threading.Lock()
-        self._profile_cache: tuple[float | None, dict[str, str], str | None] = (None, {}, None)
         self.login_gate = threading.BoundedSemaphore(LOGIN_GATE_LIMIT)
         self.cold_login_gate = self.login_gate
         self.login_backoff_range_ms = LOGIN_RETRY_BACKOFF_RANGE_MS
@@ -502,25 +473,6 @@ class SimulationService:
     def list_presets(self) -> list[dict[str, Any]]:
         return self.store.list_sim_presets()
 
-    def _resolve_quotas(self, state: dict[str, Any], requested: int, overrides: Any) -> dict[str, int]:
-        layer_counts = {layer: len(state["eligibleLayers"][layer]) for layer in ACTIVE_LAYERS}
-        if overrides is None or overrides == {}:
-            return _largest_remainder(layer_counts, requested)
-        if not isinstance(overrides, dict):
-            raise SimulationError("quotas 必须是按画像层的数字对象")
-        quotas = {layer: 0 for layer in ACTIVE_LAYERS}
-        for raw_layer, raw_value in overrides.items():
-            if raw_layer not in ACTIVE_LAYERS:
-                raise SimulationError("quotas 包含未知画像层：" + str(raw_layer)[:40])
-            if isinstance(raw_value, bool) or not isinstance(raw_value, int) or raw_value < 0:
-                raise SimulationError("每个画像层配额必须是非负整数")
-            if raw_value > layer_counts.get(raw_layer, 0):
-                raise SimulationError(f"{raw_layer} 的配额不能超过可模拟人数 {layer_counts.get(raw_layer, 0)}")
-            quotas[raw_layer] = raw_value
-        if sum(quotas.values()) != requested:
-            raise SimulationError(f"各画像层配额之和必须等于模拟用户数 {requested}")
-        return quotas
-
     def create_preset(self, payload: Any) -> dict[str, Any]:
         if not isinstance(payload, dict):
             raise SimulationError("请求体必须是 JSON 对象")
@@ -533,8 +485,7 @@ class SimulationService:
         spec = self._scenario(scenario_id.strip())
         if not spec.get("ready"):
             raise SimulationError(spec.get("unavailableReason") or "该场景不可用")
-        state = self._profile_state()
-        eligible_count = int(state["eligibleCount"])
+        eligible_count = len(self.runner.accounts_private())
         intensity_id = payload.get("intensity", spec["defaultIntensity"])
         if not isinstance(intensity_id, str) or intensity_id not in INTENSITIES:
             raise SimulationError("intensity 必须是 light / standard / peak")
@@ -544,7 +495,7 @@ class SimulationService:
         raw_seed = payload.get("seed", 20261222)
         if isinstance(raw_seed, bool) or not isinstance(raw_seed, int) or raw_seed < 0 or raw_seed > 2_147_483_647:
             raise SimulationError("seed 必须在 0–2147483647 之间")
-        quotas = self._resolve_quotas(state, raw_count, payload.get("quotas"))
+        quotas = {layer: 0 for layer in ACTIVE_LAYERS}
         preset_id = "preset-" + uuid.uuid4().hex[:10]
         self.store.create_sim_preset(
             preset_id, name=name.strip(), scenario_id=spec["id"], intensity=intensity_id,
@@ -557,113 +508,13 @@ class SimulationService:
         return self.store.delete_sim_preset(preset_id)
 
     # -- profiles / catalog ---------------------------------------------------
-    def _load_profiles(self) -> tuple[dict[str, str], str | None]:
-        path = getattr(self.settings, "simulation_profiles_file", None)
-        if not isinstance(path, Path):
-            return {}, "未配置画像源文件"
-        try:
-            stat = path.stat()
-        except OSError:
-            self._profile_cache = (None, {}, "未找到画像源文件（" + path.name + "）")
-            return {}, self._profile_cache[2]
-        mtime = stat.st_mtime
-        with self._lock:
-            cached_mtime, cached_map, cached_error = self._profile_cache
-            if cached_mtime == mtime:
-                return cached_map, cached_error
-        try:
-            if path.suffix.lower() == ".json":
-                mapping = self._load_json_profiles(path)
-            elif path.suffix.lower() in {".xlsx", ".xlsm"}:
-                mapping = self._load_xlsx_profiles(path)
-            else:
-                raise ValueError("画像源仅支持 .xlsx / .json")
-            error = None
-        except Exception as exc:
-            LOGGER.warning("simulation profile source unavailable: %s", str(exc)[:300])
-            mapping, error = {}, "画像源无法读取：" + str(exc)[:240]
-        with self._lock:
-            self._profile_cache = (mtime, mapping, error)
-        return mapping, error
-
-    @staticmethod
-    def _load_json_profiles(path: Path) -> dict[str, str]:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        raw = payload.get("profiles", payload) if isinstance(payload, dict) else payload
-        result: dict[str, str] = {}
-        if isinstance(raw, dict):
-            for user_id, layer in raw.items():
-                if isinstance(user_id, str) and user_id.strip():
-                    result[user_id.strip()] = _normalize_layer(layer)
-        elif isinstance(raw, list):
-            for item in raw:
-                if isinstance(item, dict):
-                    user_id = item.get("userId") or item.get("account") or item.get("OA账号")
-                    layer = item.get("layer") or item.get("建议初始画像")
-                    if isinstance(user_id, str) and user_id.strip():
-                        result[user_id.strip()] = _normalize_layer(layer)
-        if not result:
-            raise ValueError("画像 JSON 为空或格式不正确")
-        return result
-
-    @staticmethod
-    def _load_xlsx_profiles(path: Path) -> dict[str, str]:
-        from openpyxl import load_workbook
-
-        workbook = load_workbook(path, read_only=True, data_only=True)
-        try:
-            sheet = workbook["04_人员画像与分层"] if "04_人员画像与分层" in workbook.sheetnames else None
-            if sheet is None:
-                raise ValueError("缺少工作表 04_人员画像与分层")
-            header: list[str] | None = None
-            for row in sheet.iter_rows(values_only=True):
-                values = ["" if cell is None else str(cell).strip() for cell in row]
-                if "OA账号" in values and "建议初始画像" in values:
-                    header = values
-                    break
-            if header is None:
-                raise ValueError("画像表头缺少 OA账号 / 建议初始画像")
-            user_idx = header.index("OA账号")
-            layer_idx = header.index("建议初始画像")
-            result: dict[str, str] = {}
-            for row in sheet.iter_rows(values_only=True):
-                if len(row) <= max(user_idx, layer_idx):
-                    continue
-                user_id = row[user_idx]
-                layer = row[layer_idx]
-                if isinstance(user_id, str) and user_id.strip() and user_id.strip() != "OA账号":
-                    result[user_id.strip()] = _normalize_layer(layer)
-            if not result:
-                raise ValueError("画像工作表没有数据行")
-            return result
-        finally:
-            workbook.close()
-
     def _profile_state(self) -> dict[str, Any]:
-        mapping, source_error = self._load_profiles()
-        accounts = {account.user_id: account for account in self.runner.accounts_private()}
-        counts = {layer: 0 for layer in LAYER_ORDER}
-        eligible_layers: dict[str, list[str]] = {layer: [] for layer in ACTIVE_LAYERS}
-        for user_id in accounts:
-            layer = _normalize_layer(mapping.get(user_id))
-            counts[layer] += 1
-            if layer in eligible_layers:
-                eligible_layers[layer].append(user_id)
-        for layer in ACTIVE_LAYERS:
-            eligible_layers[layer].sort()
-        eligible_count = sum(len(items) for items in eligible_layers.values())
-        path = getattr(self.settings, "simulation_profiles_file", None)
+        accounts = self.runner.accounts_private()
         return {
-            "sourceName": path.name if isinstance(path, Path) else "",
-            "sourceError": source_error,
+            "randomAtStart": True,
             "totalAccounts": len(accounts),
-            "matchedAccounts": sum(1 for user_id in accounts if user_id in mapping),
-            "eligibleCount": eligible_count,
-            "layers": [
-                {"id": layer, "label": layer, "count": counts[layer], "eligible": layer in ACTIVE_LAYERS}
-                for layer in LAYER_ORDER
-            ],
-            "eligibleLayers": eligible_layers,
+            "eligibleCount": len(accounts),
+            "layers": [{"id": layer, "label": layer} for layer in ACTIVE_LAYERS],
         }
 
     def _estimate_duration_ms(self, user_count: int, intensity_id: str, worker_count: int) -> int:
@@ -693,7 +544,7 @@ class SimulationService:
                 item["ready"] = False
             elif eligible_count <= 0:
                 item["ready"] = False
-                item["unavailableReason"] = "没有已匹配历史画像且可模拟的账号；请检查画像源或账号清单。"
+                item["unavailableReason"] = "没有已授权账号；请先在“管理账号”中导入账号。"
             item["recommendedUsers"] = min(spec["recommendedUsers"], eligible_count) if eligible_count else 0
             worker_count = max(1, min(int(self.runner.max_browsers), int(INTENSITIES[spec["defaultIntensity"]]["concurrencyMax"]), max(1, item["recommendedUsers"])))
             item["estimatedDurationMs"] = self._estimate_duration_ms(max(1, item["recommendedUsers"]), spec["defaultIntensity"], worker_count)
@@ -736,7 +587,7 @@ class SimulationService:
         default_scenario = ready[0] if ready else scenarios[0]
         default_users = min(default_scenario["recommendedUsers"] or 0, eligible_count)
         return {
-            "profiles": {key: value for key, value in state.items() if key != "eligibleLayers"},
+            "profiles": state,
             "scenarios": scenarios,
             "intensities": [dict(preset) for preset in INTENSITIES.values()],
             "defaults": {
@@ -777,7 +628,7 @@ class SimulationService:
         state = self._profile_state()
         eligible_count = int(state["eligibleCount"])
         if eligible_count <= 0:
-            raise SimulationError("没有可用于模拟的已画像账号")
+            raise SimulationError("没有已授权的可模拟账号，请先导入账号")
         if not spec.get("ready"):
             raise SimulationError(spec.get("unavailableReason") or "该场景的业务宏尚未备案")
         if "modules" in payload and spec["id"] != "daily-readonly":
@@ -791,7 +642,7 @@ class SimulationService:
         if not isinstance(intensity_id, str) or intensity_id not in INTENSITIES:
             raise SimulationError("intensity 必须是 light / standard / peak")
         if "modules" in payload:
-            return self._start_module_mode(payload, spec, state, eligible_count, intensity_id)
+            return self._start_module_mode(payload, spec, eligible_count, intensity_id)
         raw_user_ids = payload.get("userIds")
         specified_ids: list[str] | None = None
         if raw_user_ids is not None:
@@ -861,25 +712,19 @@ class SimulationService:
         rng = random.Random(seed)
         selected: list[dict[str, Any]] = []
         if specified_ids is not None:
-            layer_by_uid = {uid: layer for layer in ACTIVE_LAYERS for uid in state["eligibleLayers"][layer]}
-            unavailable = [uid for uid in specified_ids if uid not in accounts_by_id or uid not in layer_by_uid]
+            unavailable = [uid for uid in specified_ids if uid not in accounts_by_id]
             if unavailable:
-                raise SimulationError("指定账号中有不可模拟或未授权账号：" + ", ".join(unavailable[:3]))
-            quotas = {layer: 0 for layer in ACTIVE_LAYERS}
-            for uid in specified_ids:
-                layer = layer_by_uid[uid]
-                quotas[layer] += 1
-                selected.append({"account": accounts_by_id[uid], "userId": uid, "layer": layer})
+                raise SimulationError("指定账号中有未授权账号：" + ", ".join(unavailable[:3]))
+            selected_ids = list(specified_ids)
         else:
-            quotas = self._resolve_quotas(state, raw_count, payload.get("quotas"))
-            for layer in ACTIVE_LAYERS:
-                candidates = state["eligibleLayers"][layer]
-                take = quotas.get(layer, 0)
-                if take > 0:
-                    chosen = rng.sample(candidates, take)
-                    for user_id in chosen:
-                        selected.append({"account": accounts_by_id[user_id], "userId": user_id, "layer": layer})
-            rng.shuffle(selected)
+            selected_ids = rng.sample(sorted(accounts_by_id), raw_count)
+            rng.shuffle(selected_ids)
+        layers = random_profile_layers(selected_ids, rng)
+        quotas = {layer: 0 for layer in ACTIVE_LAYERS}
+        for uid in selected_ids:
+            layer = layers[uid]
+            quotas[layer] += 1
+            selected.append({"account": accounts_by_id[uid], "userId": uid, "layer": layer})
         if len(selected) != raw_count:
             raise SimulationError("抽样结果与所选人数不一致，请重试")
         sim_id = "sim-" + uuid.uuid4().hex[:12]
@@ -912,6 +757,7 @@ class SimulationService:
             "macros": [{"id": m["id"], "title": m["title"]} for m in macro_list],
             "macroIds": selected_macro_ids, "macroCount": len(macro_list),
             "accountSource": "specified" if specified_ids is not None else "random",
+            "profileSource": "random-at-start",
             "concurrencyLimit": worker_count, "targetConcurrencyMax": int(preset["concurrencyMax"]),
             "targetMin": int(preset["targetMin"]), "targetMax": int(preset["targetMax"]),
             "estimatedDurationMs": estimated, "dwellEnabled": self.settings.dwell is not None,
@@ -939,14 +785,13 @@ class SimulationService:
         thread.start()
         return self.get(sim_id)
 
-    def _start_module_mode(self, payload: dict[str, Any], spec: dict[str, Any], state: dict[str, Any], eligible_count: int, intensity_id: str) -> dict[str, Any]:
+    def _start_module_mode(self, payload: dict[str, Any], spec: dict[str, Any], eligible_count: int, intensity_id: str) -> dict[str, Any]:
         """Validate daily per-module configuration and launch concurrency-capped plans."""
         raw_modules = payload.get("modules")
         if not isinstance(raw_modules, list) or not (1 <= len(raw_modules) <= 4):
             raise SimulationError("modules 必须是 1–4 个功能模块配置项组成的非空数组")
         modules_by_id = {item["id"]: item for item in LICENSE_MODULES}
         accounts_by_id = {account.user_id: account for account in self.runner.accounts_private()}
-        layer_by_uid = {uid: layer for layer in ACTIVE_LAYERS for uid in state["eligibleLayers"][layer]}
         normalized: list[dict[str, Any]] = []
         seen_modules: set[str] = set()
         seen_users: set[str] = set()
@@ -985,9 +830,9 @@ class SimulationService:
             duplicated = [uid for uid in user_ids if uid in seen_users]
             if duplicated:
                 raise SimulationError("账号只能属于一个模块，以下账号被重复分配：" + ", ".join(duplicated[:3]))
-            unavailable = [uid for uid in user_ids if uid not in accounts_by_id or uid not in layer_by_uid]
+            unavailable = [uid for uid in user_ids if uid not in accounts_by_id]
             if unavailable:
-                raise SimulationError("指定账号中有不可模拟或未授权账号：" + ", ".join(unavailable[:3]))
+                raise SimulationError("指定账号中有未授权账号：" + ", ".join(unavailable[:3]))
             concurrency = item.get("concurrency")
             if isinstance(concurrency, bool) or not isinstance(concurrency, int):
                 raise SimulationError(f"模块「{name}」的 concurrency 必须是整数")
@@ -1012,6 +857,7 @@ class SimulationService:
         else:
             seed = raw_seed
         rng = random.Random(seed)
+        layer_by_uid = random_profile_layers([uid for module in normalized for uid in module["userIds"]], rng)
         preset = INTENSITIES[intensity_id]
         policy = self.get_policy()
         sim_id = "sim-" + uuid.uuid4().hex[:12]
@@ -1055,7 +901,7 @@ class SimulationService:
             "moduleMode": True, "modules": normalized,
             "macros": [{"id": macro["id"], "title": macro["title"]} for macro in macro_list_union],
             "macroIds": macro_ids_union, "macroCount": len(macro_list_union),
-            "accountSource": "modules", "concurrencyLimit": worker_count,
+            "accountSource": "modules", "profileSource": "random-at-start", "concurrencyLimit": worker_count,
             "targetConcurrencyMax": int(preset["concurrencyMax"]),
             "targetMin": int(preset["targetMin"]), "targetMax": int(preset["targetMax"]),
             "moduleConcurrencyTotal": total_concurrency,

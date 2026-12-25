@@ -253,13 +253,7 @@ class Application:
         return test_llm_config(load_planner_config(self.settings.repo_root))
 
     def accounts_payload(self) -> dict[str, Any]:
-        eligible_ids: set[str] = set()
-        try:
-            state = self.simulations._profile_state()
-            eligible_ids = {uid for uids in state.get("eligibleLayers", {}).values() for uid in uids}
-        except Exception:
-            LOGGER.exception("failed to compute eligible accounts for module configuration")
-        accounts = [{**item, "eligible": item.get("userId") in eligible_ids} for item in self.runner.accounts_public()]
+        accounts = [{**item, "eligible": True} for item in self.runner.accounts_public()]
         return {
             "accounts": accounts,
             "sessions": self.runner.list_sessions(),

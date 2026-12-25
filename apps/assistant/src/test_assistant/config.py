@@ -138,7 +138,6 @@ class Settings:
     allowed_domains: tuple[str, ...] = DEFAULT_ALLOWED_DOMAINS
     worker_timeout_seconds: float = 180.0
     standard_actions_file: Path | None = None
-    simulation_profiles_file: Path | None = None
 
     @classmethod
     def create(
@@ -157,7 +156,6 @@ class Settings:
         dwell: str | None = None,
         login: str | None = None,
         standard_actions_file: Path | None = None,
-        simulation_profiles_file: Path | None = None,
     ) -> "Settings":
         frozen = _is_frozen()
         repo = (repo_root or _default_repo_root()).resolve()
@@ -200,14 +198,6 @@ class Settings:
         else:
             candidates = ([repo / "local-data" / "action-library.json", bundle / "resources" / "action-library.json"] if frozen else [repo.parent / "local-data" / "action-library.json"])
             standard_path = next((item.resolve() for item in candidates if item.is_file()), candidates[0].resolve())
-        env_sim_profiles = (os.environ.get("TEST_ASSISTANT_SIM_PROFILE_FILE") or "").strip()
-        if simulation_profiles_file is not None:
-            sim_profiles_path = Path(simulation_profiles_file).expanduser().resolve()
-        elif env_sim_profiles:
-            sim_profiles_path = Path(env_sim_profiles).expanduser().resolve()
-        else:
-            candidates = ([repo / "local-data" / "profile-sample.xlsx", bundle / "resources" / "profile-sample.xlsx"] if frozen else [repo.parent / "local-data" / "profile-sample.xlsx"])
-            sim_profiles_path = next((item.resolve() for item in candidates if item.is_file()), candidates[0].resolve())
         return cls(
             repo_root=repo,
             bundle_root=bundle,
@@ -226,5 +216,4 @@ class Settings:
             headless=headless,
             allowed_domains=tuple(patterns),
             standard_actions_file=standard_path,
-            simulation_profiles_file=sim_profiles_path,
         )

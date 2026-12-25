@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from .runner import is_transient_login_error
-from .simulation import ACTIVE_LAYERS, BUSINESS_MACROS, MANUAL_CHALLENGE_RE, SimulationService
+from .simulation import BUSINESS_MACROS, MANUAL_CHALLENGE_RE, SimulationService, random_profile_layers
 from .simulation_modules import (
     CALIBRATED_MACRO_IDS, LICENSE_MODULES, LOGIN_GATE_LIMIT, LOGIN_MAX_ATTEMPTS,
     LOGIN_RETRY_BACKOFF_RANGE_MS, MODULE_LIMITS, RESIDENT_LOGIN_JITTER_MAX_MS, macro_module,
@@ -172,10 +172,9 @@ class ResidentService:
         if source not in {"random", "specified", "daily-sample"}:
             raise ResidentError("accountSource 必须是 random / specified / daily-sample")
         accounts_by_id = {account.user_id: account for account in self.runner.accounts_private()}
-        layer_by_uid = {uid: layer for layer in ACTIVE_LAYERS for uid in state["eligibleLayers"][layer]}
         eligible_count = int(state["eligibleCount"])
         if eligible_count <= 0:
-            raise ResidentError("没有可用于常驻的已画像账号")
+            raise ResidentError("没有已授权的可模拟账号，请先导入账号")
         selected: list[dict[str, Any]] = []
         daily_run_id: str | None = None
         if source == "random":
@@ -184,13 +183,7 @@ class ResidentService:
                 raise ResidentError("常驻账号池数量必须是 1–64 的整数")
             if raw_count > eligible_count:
                 raise ResidentError(f"常驻账号池不能超过可模拟账号数 {eligible_count}")
-            quotas = self.simulations._resolve_quotas(state, raw_count, None)
-            for layer in ACTIVE_LAYERS:
-                take = int(quotas.get(layer, 0))
-                if take > 0:
-                    for uid in rng.sample(state["eligibleLayers"][layer], take):
-                        selected.append({"account": accounts_by_id[uid], "userId": uid, "layer": layer})
-            rng.shuffle(selected)
+            ids = rng.sample(sorted(accounts_by_id), raw_count)
         elif source == "specified":
             raw_ids = payload.get("userIds")
             if not isinstance(raw_ids, list) or not raw_ids or len(raw_ids) > 64:
@@ -203,11 +196,9 @@ class ResidentService:
                 if uid in ids:
                     raise ResidentError("指定账号不能重复：" + uid[:80])
                 ids.append(uid)
-            unavailable = [uid for uid in ids if uid not in accounts_by_id or uid not in layer_by_uid]
+            unavailable = [uid for uid in ids if uid not in accounts_by_id]
             if unavailable:
-                raise ResidentError("指定账号中有不可模拟或未授权账号：" + ", ".join(unavailable[:3]))
-            for uid in ids:
-                selected.append({"account": accounts_by_id[uid], "userId": uid, "layer": layer_by_uid[uid]})
+                raise ResidentError("指定账号中有未授权账号：" + ", ".join(unavailable[:3]))
         else:
             raw_daily = payload.get("dailyRunId")
             if raw_daily is not None:
@@ -239,11 +230,15 @@ class ResidentService:
                 if not uid or uid in ids:
                     continue
                 ids.append(uid)
-            unavailable = [uid for uid in ids if uid not in accounts_by_id or uid not in layer_by_uid]
+            unavailable = [uid for uid in ids if uid not in accounts_by_id]
             if unavailable:
-                raise ResidentError("日常样本中有账号已不可模拟，请重新抽样或改用自定义账号")
-            for uid in ids:
-                selected.append({"account": accounts_by_id[uid], "userId": uid, "layer": layer_by_uid[uid]})
+                raise ResidentError("日常样本中有账号已不可用，请重新抽样或改用自定义账号")
+        selected = [{"account": accounts_by_id[uid], "userId": uid} for uid in ids]
+        if source == "random":
+            rng.shuffle(selected)
+        layers = random_profile_layers([item["userId"] for item in selected], rng)
+        for item in selected:
+            item["layer"] = layers[item["userId"]]
         if not selected or len(selected) > 64:
             raise ResidentError("常驻账号池必须是 1–64 个账号")
         return selected, source, daily_run_id
@@ -254,7 +249,6 @@ class ResidentService:
             raise ResidentError("常驻 modules 必须是 1–4 个功能模块配置项组成的非空数组")
         modules_by_id = {item["id"]: item for item in LICENSE_MODULES}
         accounts_by_id = {account.user_id: account for account in self.runner.accounts_private()}
-        layer_by_uid = {uid: layer for layer in ACTIVE_LAYERS for uid in state["eligibleLayers"][layer]}
         raw_source = payload.get("accountSource")
         if raw_source in (None, "", "custom", "specified"):
             source, sample_mode = "custom", False
@@ -308,7 +302,7 @@ class ResidentService:
                 mid = str(user.get("module_id") or fallback_modules.get(uid) or "")
                 if mid not in modules_by_id:
                     raise ResidentError("日常样本缺少有效的许可模块归属，不能按模块沿用；请先运行模块模式日常任务")
-                if uid not in accounts_by_id or uid not in layer_by_uid:
+                if uid not in accounts_by_id:
                     unavailable.append(uid)
                     continue
                 sample_groups.setdefault(mid, []).append(uid)
@@ -363,9 +357,9 @@ class ResidentService:
                 duplicated = [uid for uid in user_ids if uid in seen_users]
                 if duplicated:
                     raise ResidentError("常驻账号只能属于一个模块，以下账号被重复分配：" + ", ".join(duplicated[:3]))
-                unavailable_custom = [uid for uid in user_ids if uid not in accounts_by_id or uid not in layer_by_uid]
+                unavailable_custom = [uid for uid in user_ids if uid not in accounts_by_id]
                 if unavailable_custom:
-                    raise ResidentError("常驻指定账号中有不可模拟或未授权账号：" + ", ".join(unavailable_custom[:3]))
+                    raise ResidentError("常驻指定账号中有未授权账号：" + ", ".join(unavailable_custom[:3]))
             if concurrency < 1 or concurrency > len(user_ids):
                 raise ResidentError(f"常驻模块「{name}」的并发数必须在 1–{len(user_ids)} 之间（不超过该模块账号数）")
             seen_users.update(user_ids)
@@ -395,7 +389,7 @@ class ResidentService:
         else:
             seed = raw_seed
         rng = random.Random(seed)
-        layer_by_uid = {uid: layer for layer in ACTIVE_LAYERS for uid in state["eligibleLayers"][layer]}
+        layer_by_uid = random_profile_layers([uid for module in modules_cfg for uid in module["userIds"]], rng)
         macro_by_id = {macro["id"]: macro for macro in BUSINESS_MACROS}
         pool_size = sum(int(module["userCount"]) for module in modules_cfg)
         total_concurrency = sum(int(module["concurrency"]) for module in modules_cfg)
@@ -434,7 +428,7 @@ class ResidentService:
             "macroIds": union_ids, "macroCount": len(union_ids),
             "accountSource": source, "dailyRunId": daily_run_id,
             "poolSize": pool_size, "onlineAccounts": pool_size, "concurrencyTotal": total_concurrency,
-            "seed": seed, "intervalRangeMs": [self.interval_range_ms[0], self.interval_range_ms[1]],
+            "seed": seed, "profileSource": "random-at-start", "intervalRangeMs": [self.interval_range_ms[0], self.interval_range_ms[1]],
             "initialOffsetMaxMs": self.initial_offset_max_ms, "reentryOffsetMaxMs": self.reentry_offset_max_ms,
             "originalMaxBrowsers": original_max, "raisedMaxBrowsers": raised,
         }

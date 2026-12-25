@@ -3,7 +3,7 @@
 ## Windows 单文件 exe
 
 - 在仓库根执行：`powershell -ExecutionPolicy Bypass -File scripts/build-exe.ps1`。需要 Python + PyInstaller、Node；脚本保存为 UTF-8 BOM（Windows PowerShell 5.1 读取中文资源路径所需），会先生成 `build/exe-staging`，再输出单文件 `dist/test-assistant.exe`（约 50 MB）。
-- 打包内容：Python 后端与 openpyxl、`test_assistant/web` 静态界面、Node 运行时 `runtime/node.exe`、`packages/execution/{worker,browser-core}` 源码与包定义，以及构建时存在的 `local-data/action-library.json` 与仿真画像 xlsx（放在 `resources/`）。不内嵌账号与 config.local.json。
+- 打包内容：Python 后端与 openpyxl、`test_assistant/web` 静态界面、Node 运行时 `runtime/node.exe`、`packages/execution/{worker,browser-core}` 源码与包定义，以及构建时存在的 `local-data/action-library.json`（放在 `resources/`）；不内置画像文件。不内嵌账号与 config.local.json。
 - 便携运行：冻结模式下默认 `data/`、`config.local.json`、`local-data/` 位于 exe 同目录；未提供外部资源时读取内嵌 `resources/`。exe 使用相邻目录作为临时解包目录（`--runtime-tmpdir .`），启动时在 exe 目录短暂生成 `_MEI*`，正常退出自动清理；本机仍需安装 Chrome/Edge。`dist/` 已被忽略，若放入本机账号/模型配置，不要直接外发该目录。
 
 

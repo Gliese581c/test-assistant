@@ -20,7 +20,7 @@ foreach ($name in @("worker", "browser-core")) {
 if (-not $CleanRelease) {
   # Local development builds keep optional workspace resources; clean release builds never embed them.
   $analysis = Join-Path (Split-Path -Parent $root) "local-data"
-  foreach ($name in @("action-library.json", "profile-sample.xlsx")) {
+  foreach ($name in @("action-library.json")) {
     $source = Join-Path $analysis $name
     if (Test-Path -LiteralPath $source) { Copy-Item -LiteralPath $source -Destination (Join-Path $staging "resources\$name") -Force }
   }

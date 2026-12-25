@@ -34,3 +34,5 @@ pnpm check        # 文档/工作区门禁 + strict 类型检查 + TS/Python 测
 6. 用 OpenPencil 设计或优化前端/桌面端页面：先读 [.agents/skills/openpencil-frontend-design/SKILL.md](.agents/skills/openpencil-frontend-design/SKILL.md)，使用 `pnpm openpencil` 安全客户端；设计 live lint 必须 errors 0 / warnings 0，并按技能做真实尺寸与交互回归。
 
 7. 公开仓库保密（强制）：每次提交、推送、打 tag 或发布前，先按 [.agents/skills/confidentiality-review/SKILL.md](.agents/skills/confidentiality-review/SKILL.md) 审查本轮完整差异与图片；真实人员信息、凭据、内部域名、公司标识、业务系统/模块名称一律不得公开，无法确认时停止提交。
+
+8. 编写或更新 Release notes 前，先按 [.agents/skills/release-notes/SKILL.md](.agents/skills/release-notes/SKILL.md)：只把用户视角内容写进 `CHANGELOG.md` 目标版本，GitHub Release 与更新弹窗复用同一正文。

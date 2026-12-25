@@ -87,11 +87,9 @@ class ObservedWorker(SimFakeWorker):
 def start_module_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, login: bool = False, max_browsers: int = 3, worker_class=ObservedWorker):
     monkeypatch.delenv("TEST_ASSISTANT_MAX_BROWSERS", raising=False)
     monkeypatch.setattr(server_module, "WorkerClient", worker_class)
-    profiles = tmp_path / "profiles.json"
-    profiles.write_text('{"alice":"常规业务型","bob":"常规业务型","carol":"低频间歇型","dave":"高频深度型","erin":"重度批量型","frank":"无日志（不纳入）"}', encoding="utf-8")
     settings = Settings.create(
         repo_root=tmp_path, data_dir=tmp_path / "data", port=0, dwell="off", target_url="http://127.0.0.1:8765/demo/expense",
-        login="{}" if login else "off", simulation_profiles_file=profiles, max_browsers=max_browsers,
+        login="{}" if login else "off", max_browsers=max_browsers,
     )
     server, app = server_module.create_server(settings)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -170,7 +168,7 @@ def test_catalog_modules_and_accounts_eligible_contract(tmp_path: Path, monkeypa
         assert len(catalog["macros"]["batches"]) == 4
         accounts = api(base, "GET", "/api/accounts")[1]["accounts"]
         flags = {item["userId"]: item["eligible"] for item in accounts}
-        assert flags == {"alice": True, "bob": True, "carol": True, "dave": True, "erin": True, "frank": False}
+        assert flags == {name: True for name in ("alice", "bob", "carol", "dave", "erin", "frank")}
         assert all(isinstance(item["eligible"], bool) for item in accounts)
         assert "password" not in json.dumps(api(base, "GET", "/api/accounts")[1], ensure_ascii=False)
     finally:
@@ -202,7 +200,7 @@ def test_daily_modules_validation_boundaries(tmp_path: Path, monkeypatch: pytest
             {**good, "modules": [{**base_item, "macroIds": ["ACT-0002", "ACT-0001"]}]},
             {**good, "modules": [{**base_item, "userIds": []}]},
             {**good, "modules": [{**base_item, "userIds": ["alice", "alice"]}]},
-            {**good, "modules": [{**base_item, "userIds": ["frank"]}]},
+            {**good, "modules": [{**base_item, "userIds": ["ghost"]}]},
             {**good, "modules": [{**base_item, "concurrency": 0}]},
             {**good, "modules": [{**base_item, "concurrency": True}]},
             {**good, "modules": [{**base_item, "concurrency": 1.5}]},

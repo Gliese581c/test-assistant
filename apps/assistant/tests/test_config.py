@@ -58,7 +58,7 @@ def test_target_url_rejects_invalid_or_embedded_credentials() -> None:
 
 def test_frozen_settings_use_bundled_worker_runtime_and_resources(tmp_path, monkeypatch) -> None:
     import sys
-    for key in ("TEST_ASSISTANT_DATA_DIR", "TEST_ASSISTANT_ACCOUNTS_FILE", "TEST_ASSISTANT_STANDARD_ACTIONS_FILE", "TEST_ASSISTANT_SIM_PROFILE_FILE"):
+    for key in ("TEST_ASSISTANT_DATA_DIR", "TEST_ASSISTANT_ACCOUNTS_FILE", "TEST_ASSISTANT_STANDARD_ACTIONS_FILE"):
         monkeypatch.delenv(key, raising=False)
     app_dir = tmp_path / "portable"
     app_dir.mkdir()
@@ -67,7 +67,6 @@ def test_frozen_settings_use_bundled_worker_runtime_and_resources(tmp_path, monk
     (bundle / "runtime" / "node.exe").write_text("", encoding="utf-8")
     (bundle / "resources").mkdir()
     (bundle / "resources" / "action-library.json").write_text("{}", encoding="utf-8")
-    (bundle / "resources" / "profile-sample.xlsx").write_bytes(b"")
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "_MEIPASS", str(bundle), raising=False)
     monkeypatch.setattr(sys, "executable", str(app_dir / "test-assistant.exe"), raising=False)
@@ -78,7 +77,6 @@ def test_frozen_settings_use_bundled_worker_runtime_and_resources(tmp_path, monk
     assert settings.accounts_file == settings.data_dir / "accounts.local.tsv"
     assert settings.worker_entry == bundle.resolve() / "packages" / "execution" / "worker" / "src" / "main.ts"
     assert settings.standard_actions_file == (bundle / "resources" / "action-library.json").resolve()
-    assert settings.simulation_profiles_file == (bundle / "resources" / "profile-sample.xlsx").resolve()
     home = tmp_path / "user-data"
     monkeypatch.setenv("TEST_ASSISTANT_HOME", str(home))
     user_settings = Settings.create()
