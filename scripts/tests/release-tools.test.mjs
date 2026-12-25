@@ -161,7 +161,7 @@ test('clean release validation enforces empty seed, updater asar files and test-
   assert.equal(pack.status, 0, pack.stderr || pack.stdout);
   const names = readZipEntryNames(zip);
   assert.ok(names.length > 0 && names.every((name) => name.startsWith('test-assistant/')));
-  assert.ok(names.includes('test-assistant/用户操作模拟台.exe'));
+  assert.ok(names.includes('test-assistant/用户操作模拟台.exe'), JSON.stringify(names.filter((name) => name.endsWith('.exe'))));
   assert.ok(names.includes('test-assistant/resources/app.asar'));
   const clean = verifyReleaseClean({ root, expectedVersion: '0.2.0' });
   assert.deepEqual(clean.errors, []);

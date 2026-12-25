@@ -57,7 +57,11 @@ jobs:
         run: |
           choco install nsis -y --no-progress
           if ($LASTEXITCODE -ne 0) { throw "choco install nsis failed: $LASTEXITCODE" }
-          $mak = (Get-Command makensis.exe -ErrorAction Stop).Source
+          $nsisDir = Join-Path ${env:ProgramFiles(x86)} 'NSIS'
+          $mak = Join-Path $nsisDir 'makensis.exe'
+          if (-not (Test-Path -LiteralPath $mak -PathType Leaf)) { throw "makensis.exe not found after choco install: $mak" }
+          $env:PATH = "$nsisDir;$env:PATH"
+          $nsisDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           & $mak /VERSION
           if ($LASTEXITCODE -ne 0) { throw 'makensis is not runnable' }
           Write-Host "makensis ready: $mak"
