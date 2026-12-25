@@ -1,0 +1,3 @@
+# Python uv workspace root; applications live under apps/*.
+[tool.uv.workspace]
+members = ["apps/*"]

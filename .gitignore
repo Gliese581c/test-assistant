@@ -1,0 +1,43 @@
+# dependencies and build outputs
+node_modules/
+.venv/
+venv/
+dist/
+/build/
+lib/
+desktop/node_modules/
+desktop/release/
+desktop/resources/
+!scripts/lib/
+coverage/
+*.tsbuildinfo
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# local configuration, credentials, runtime data and evidence
+.env
+.env.*
+!.env.example
+# local config may contain API keys; copy config.example.json to config.local.json
+config.local.json
+*.local.json
+accounts.local.*
+*.local.csv
+*.local.tsv
+.test-assistant/
+artifacts/
+*.log
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# editors and OS noise
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

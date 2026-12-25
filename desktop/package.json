@@ -1,0 +1,52 @@
+{
+  "name": "test-assistant-desktop",
+  "version": "0.2.0",
+  "private": true,
+  "description": "用户操作模拟台 Electron 桌面外壳：启动内置 Python/Node 后端并在窗口中打开本地工作台",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "pack:dir": "electron-builder --dir --win --x64"
+  },
+  "devDependencies": {
+    "electron": "33.4.11",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "com.testassistant.desktop",
+    "productName": "用户操作模拟台",
+    "asar": true,
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "main.cjs",
+      "package.json",
+      "build/icon.ico",
+      "build/icon.png",
+      "updater/**/*.cjs",
+      "preload-updater.cjs"
+    ],
+    "extraResources": [
+      {
+        "from": "resources/backend",
+        "to": "backend"
+      },
+      {
+        "from": "resources/seed",
+        "to": "seed"
+      },
+      {
+        "from": "resources/browser",
+        "to": "browser"
+      }
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "artifactName": "TestAssistant-Setup-${version}.${ext}",
+      "target": "dir"
+    }
+  },
+  "author": "Test Assistant"
+}

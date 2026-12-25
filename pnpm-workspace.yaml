@@ -1,0 +1,3 @@
+# Workspace packages follow packages/<group>/<pkg>/; group directories are containers.
+packages:
+  - packages/*/*

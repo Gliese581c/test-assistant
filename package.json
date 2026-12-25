@@ -1,0 +1,31 @@
+{
+  "name": "test-assistant-workspace",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.1.0",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "verify:workspace": "node scripts/verify-workspace.mjs",
+    "verify:docs": "node scripts/verify-docs.mjs",
+    "verify:notes": "node scripts/verify-agent-notes.mjs",
+    "verify:packaging": "node scripts/verify-packaging.mjs",
+    "verify:release-clean": "node scripts/verify-release-clean.mjs",
+    "version:check": "node scripts/release-version.mjs",
+    "verify": "pnpm run verify:workspace && pnpm run verify:docs && pnpm run verify:notes && pnpm run verify:packaging",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test:ts": "node scripts/tests/gates.test.mjs && node --test packages/execution/worker/test/dwell-actions.test.mjs packages/execution/browser-core/test/ax.test.mjs packages/execution/browser-core/test/domain.test.mjs packages/execution/browser-core/test/browser-diagnostics.test.mjs packages/execution/browser-core/test/navigate-readiness.test.mjs packages/execution/browser-core/test/shared-browser.test.mjs packages/execution/worker/test/repl.test.mjs packages/execution/worker/test/browser-helpers.test.mjs packages/execution/worker/test/browser-integration.test.mjs packages/execution/worker/test/browser-pool.test.mjs packages/execution/worker/test/worker-process.integration.test.mjs scripts/tests/openpencil.test.mjs scripts/tests/workbench-v4.test.mjs scripts/tests/desktop-main-navigation.test.mjs scripts/tests/release-tools.test.mjs scripts/tests/updater.test.mjs",
+    "test:py": "python -m pytest -p no:asyncio apps/assistant/tests",
+    "test": "pnpm run test:ts && pnpm run test:py",
+    "check": "pnpm run verify && pnpm run typecheck && pnpm run test",
+    "start": "python apps/assistant/run.py",
+    "openpencil": "node scripts/openpencil.mjs",
+    "bench:headless": "python scripts/benchmark-headless-memory.py"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "typescript": "^6.0.3"
+  }
+}

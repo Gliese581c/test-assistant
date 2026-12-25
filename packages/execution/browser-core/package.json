@@ -1,0 +1,18 @@
+{
+  "name": "@test-assistant/execution-browser-core",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Trimmed browser-use kernel embedded in test-assistant: launcher, CDP session, screenshot, AX snapshot and domain guard.",
+  "main": "lib/index.js",
+  "types": "lib/types/index.d.ts",
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}

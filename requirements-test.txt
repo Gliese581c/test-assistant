@@ -1,0 +1,4 @@
+# Pinned Python test dependencies shared by CI and release gates.
+pytest==8.3.0
+openpyxl==3.1.5
+xlrd==2.0.2

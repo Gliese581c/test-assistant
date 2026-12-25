@@ -1,0 +1,1403 @@
+"""Long-lived resident-active scheduler: account browsers stay open and perform random calibrated read-only macros."""
+from __future__ import annotations
+
+import json
+import logging
+import random
+import secrets
+import threading
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable
+
+from .runner import is_transient_login_error
+from .simulation import ACTIVE_LAYERS, BUSINESS_MACROS, MANUAL_CHALLENGE_RE, SimulationService
+from .simulation_modules import (
+    CALIBRATED_MACRO_IDS, LICENSE_MODULES, LOGIN_GATE_LIMIT, LOGIN_MAX_ATTEMPTS,
+    LOGIN_RETRY_BACKOFF_RANGE_MS, MODULE_LIMITS, RESIDENT_LOGIN_JITTER_MAX_MS, macro_module,
+)
+from .store import Store, now_iso
+
+LOGGER = logging.getLogger("test_assistant.resident")
+RESIDENT_INTERVAL_RANGE_MS = (29 * 60 * 1000, 31 * 60 * 1000)
+DEFAULT_INTERVAL_RANGE_MS = RESIDENT_INTERVAL_RANGE_MS
+DEFAULT_INITIAL_OFFSET_MAX_MS = 60 * 1000
+RESIDENT_REENTRY_OFFSET_MAX_MS = 60 * 1000
+TERMINAL_STATUSES = {"stopped", "failed"}
+ACTIVE_STATUSES = {"running", "paused", "stopping"}
+
+
+class ResidentError(Exception):
+    pass
+
+
+def _iso_at(timestamp: float) -> str:
+    return datetime.fromtimestamp(timestamp, tz=timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _parse_iso(value: Any) -> float | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _looks_like_login_error(message: str) -> bool:
+    lower = message.lower()
+    return any(token in message for token in ("登录", "未登录", "会话失效", "会话过期")) or any(
+        token in lower for token in ("login", "signin", "unauthorized", "401")
+    )
+
+
+class _ResidentControl:
+    def __init__(self, run_id: str, *, original_max_browsers: int, pool_size: int, raised_max_browsers: bool, macros: list[dict[str, Any]],
+                 module_mode: bool = False, modules: list[dict[str, Any]] | None = None, module_by_user: dict[str, dict[str, Any]] | None = None,
+                 module_semaphores: dict[str, threading.BoundedSemaphore] | None = None, login_gate: threading.BoundedSemaphore | None = None):
+        self.run_id = run_id
+        self.original_max_browsers = original_max_browsers
+        self.pool_size = pool_size
+        self.raised_max_browsers = raised_max_browsers
+        self.macros = macros
+        self.module_mode = module_mode
+        self.modules = modules or []
+        self.module_by_user = module_by_user or {}
+        self.module_semaphores = module_semaphores or {}
+        self.login_gate = login_gate or threading.BoundedSemaphore(LOGIN_GATE_LIMIT)
+        self.executing: set[str] = set()
+        self.state_lock = threading.Lock()
+        self.login_attempts: dict[str, int] = {}
+        self.login_stage: dict[str, str] = {}
+        self.stop_event = threading.Event()
+        self.run_event = threading.Event()
+        self.run_event.set()
+        self.done_event = threading.Event()
+        self.workers: dict[str, threading.Thread] = {}
+        self.workers_lock = threading.Lock()
+        self.coordinator: threading.Thread | None = None
+
+
+class ResidentService:
+    def __init__(
+        self,
+        simulations: SimulationService,
+        store: Store,
+        runner: Any,
+        set_max_browsers: Callable[[int], Any] | None = None,
+        *,
+        interval_range_ms: tuple[int, int] = DEFAULT_INTERVAL_RANGE_MS,
+        initial_offset_max_ms: int = DEFAULT_INITIAL_OFFSET_MAX_MS,
+    ) -> None:
+        self.simulations = simulations
+        self.store = store
+        self.runner = runner
+        self.set_max_browsers = set_max_browsers
+        low, high = int(interval_range_ms[0]), int(interval_range_ms[1])
+        if low <= 0 or high < low:
+            raise ValueError("interval_range_ms must be positive and ordered")
+        self.interval_range_ms = (low, high)
+        self.initial_offset_max_ms = max(0, int(initial_offset_max_ms))
+        self.reentry_offset_max_ms = RESIDENT_REENTRY_OFFSET_MAX_MS
+        self.resume_join_timeout_s = 1.0
+        self.login_gate = threading.BoundedSemaphore(LOGIN_GATE_LIMIT)
+        self.cold_login_gate = self.login_gate
+        self.login_backoff_range_ms = LOGIN_RETRY_BACKOFF_RANGE_MS
+        self.login_jitter_max_ms = RESIDENT_LOGIN_JITTER_MAX_MS
+        self.poll_seconds = 0.2
+        self._lock = threading.RLock()
+        self._controls: dict[str, _ResidentControl] = {}
+        self._recover_interrupted_runs()
+
+    @staticmethod
+    def _choose_macro(macros: list[dict[str, Any]], last_macro_id: Any) -> dict[str, Any]:
+        if not macros:
+            raise ResidentError("没有可用于常驻的只读宏")
+        candidates = [item for item in macros if item["id"] != last_macro_id] if len(macros) > 1 else macros
+        return random.choice(candidates or macros)
+
+    # -- lifecycle helpers ----------------------------------------------------
+    def _recover_interrupted_runs(self) -> None:
+        try:
+            stale = self.store.interrupt_resident_runs()
+        except Exception:
+            LOGGER.exception("failed to interrupt stale resident runs")
+            return
+        for row in stale:
+            try:
+                config = json.loads(row.get("config_json") or "{}")
+            except Exception:
+                config = {}
+            if config.get("raisedMaxBrowsers") and isinstance(config.get("originalMaxBrowsers"), int):
+                try:
+                    self._set_max_browsers_value(int(config["originalMaxBrowsers"]))
+                except Exception:
+                    LOGGER.exception("failed to restore max browsers after interrupted resident run %s", row.get("id"))
+
+    def _set_max_browsers_value(self, value: int) -> None:
+        if self.set_max_browsers is not None:
+            self.set_max_browsers(value)
+        else:
+            self.runner.set_max_browsers(value)
+
+    def _account_display(self, user_id: str) -> dict[str, Any]:
+        try:
+            account = self.runner._require_account(user_id)
+        except KeyError:
+            return {"displayName": user_id, "role": "", "userId": user_id}
+        return {"displayName": account.display_name or user_id, "role": account.role, "userId": user_id}
+
+    # -- validation / start ---------------------------------------------------
+    def _validated_macros(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
+        by_id = {macro["id"]: macro for macro in BUSINESS_MACROS}
+        raw = payload.get("macroIds")
+        if raw is None:
+            return list(BUSINESS_MACROS)
+        if not isinstance(raw, list) or not raw or any(not isinstance(item, str) or not item.strip() for item in raw):
+            raise ResidentError("macroIds 必须是非空字符串数组")
+        ids = [item.strip() for item in raw]
+        if len(set(ids)) != len(ids):
+            raise ResidentError("macroIds 不能包含重复宏")
+        bad = [mid for mid in ids if mid not in by_id]
+        if bad:
+            raise ResidentError("常驻只允许使用已校准的 G0/P0/P1 只读宏，包含未备案宏：" + ", ".join(bad[:3]))
+        if len(set(ids)) < 2:
+            raise ResidentError("常驻至少选择 2 个已校准只读宏，确保同一账号连续两次不重复同一宏")
+        selected = set(ids)
+        return [macro for macro in BUSINESS_MACROS if macro["id"] in selected]
+
+    def _select_accounts(self, payload: dict[str, Any], state: dict[str, Any], rng: random.Random) -> tuple[list[dict[str, Any]], str, str | None]:
+        source = payload.get("accountSource") or "random"
+        if source not in {"random", "specified", "daily-sample"}:
+            raise ResidentError("accountSource 必须是 random / specified / daily-sample")
+        accounts_by_id = {account.user_id: account for account in self.runner.accounts_private()}
+        layer_by_uid = {uid: layer for layer in ACTIVE_LAYERS for uid in state["eligibleLayers"][layer]}
+        eligible_count = int(state["eligibleCount"])
+        if eligible_count <= 0:
+            raise ResidentError("没有可用于常驻的已画像账号")
+        selected: list[dict[str, Any]] = []
+        daily_run_id: str | None = None
+        if source == "random":
+            raw_count = payload.get("count", 15)
+            if isinstance(raw_count, bool) or not isinstance(raw_count, int) or raw_count < 1 or raw_count > 64:
+                raise ResidentError("常驻账号池数量必须是 1–64 的整数")
+            if raw_count > eligible_count:
+                raise ResidentError(f"常驻账号池不能超过可模拟账号数 {eligible_count}")
+            quotas = self.simulations._resolve_quotas(state, raw_count, None)
+            for layer in ACTIVE_LAYERS:
+                take = int(quotas.get(layer, 0))
+                if take > 0:
+                    for uid in rng.sample(state["eligibleLayers"][layer], take):
+                        selected.append({"account": accounts_by_id[uid], "userId": uid, "layer": layer})
+            rng.shuffle(selected)
+        elif source == "specified":
+            raw_ids = payload.get("userIds")
+            if not isinstance(raw_ids, list) or not raw_ids or len(raw_ids) > 64:
+                raise ResidentError("指定账号 userIds 必须是 1–64 个账号的数组")
+            ids: list[str] = []
+            for raw in raw_ids:
+                if not isinstance(raw, str) or not raw.strip():
+                    raise ResidentError("指定账号必须是非空字符串")
+                uid = raw.strip()
+                if uid in ids:
+                    raise ResidentError("指定账号不能重复：" + uid[:80])
+                ids.append(uid)
+            unavailable = [uid for uid in ids if uid not in accounts_by_id or uid not in layer_by_uid]
+            if unavailable:
+                raise ResidentError("指定账号中有不可模拟或未授权账号：" + ", ".join(unavailable[:3]))
+            for uid in ids:
+                selected.append({"account": accounts_by_id[uid], "userId": uid, "layer": layer_by_uid[uid]})
+        else:
+            raw_daily = payload.get("dailyRunId")
+            if raw_daily is not None:
+                if not isinstance(raw_daily, str) or not raw_daily.strip():
+                    raise ResidentError("dailyRunId 必须是非空字符串")
+                raw = self.store.get_simulation(raw_daily.strip())
+                if raw is None:
+                    raise ResidentError("日常样本任务不存在：" + raw_daily[:80])
+                run_row = raw["run"]
+                if run_row.get("scenario_id") != "daily-readonly":
+                    raise ResidentError("只能沿用日常只读活跃任务的样本")
+                if run_row.get("status") not in {"completed", "stopped", "failed"}:
+                    raise ResidentError("日常任务尚未结束，不能沿用其样本")
+                daily_run_id = str(run_row["id"])
+            else:
+                row = self.store.latest_finished_simulation("daily-readonly")
+                if row is None:
+                    raise ResidentError("还没有已完成的日常只读活跃任务，无法沿用日常样本")
+                raw = self.store.get_simulation(str(row["id"]))
+                daily_run_id = str(row["id"])
+            users = raw.get("users", []) if raw else []
+            if not users:
+                raise ResidentError("最近日常样本为空，无法沿用")
+            if len(users) > 64:
+                raise ResidentError(f"最近日常样本有 {len(users)} 人，超过常驻上限 64；请改用自定义账号或先将日常样本调小")
+            ids = []
+            for user in users:
+                uid = str(user.get("user_id") or "")
+                if not uid or uid in ids:
+                    continue
+                ids.append(uid)
+            unavailable = [uid for uid in ids if uid not in accounts_by_id or uid not in layer_by_uid]
+            if unavailable:
+                raise ResidentError("日常样本中有账号已不可模拟，请重新抽样或改用自定义账号")
+            for uid in ids:
+                selected.append({"account": accounts_by_id[uid], "userId": uid, "layer": layer_by_uid[uid]})
+        if not selected or len(selected) > 64:
+            raise ResidentError("常驻账号池必须是 1–64 个账号")
+        return selected, source, daily_run_id
+
+    def _resolve_modules_config(self, payload: dict[str, Any], state: dict[str, Any]) -> tuple[list[dict[str, Any]], str, str | None]:
+        raw_modules = payload.get("modules")
+        if not isinstance(raw_modules, list) or not (1 <= len(raw_modules) <= 4):
+            raise ResidentError("常驻 modules 必须是 1–4 个功能模块配置项组成的非空数组")
+        modules_by_id = {item["id"]: item for item in LICENSE_MODULES}
+        accounts_by_id = {account.user_id: account for account in self.runner.accounts_private()}
+        layer_by_uid = {uid: layer for layer in ACTIVE_LAYERS for uid in state["eligibleLayers"][layer]}
+        raw_source = payload.get("accountSource")
+        if raw_source in (None, "", "custom", "specified"):
+            source, sample_mode = "custom", False
+        elif raw_source == "daily-sample":
+            source, sample_mode = "daily-sample", True
+        else:
+            raise ResidentError("常驻模块模式的 accountSource 必须是 custom 或 daily-sample")
+        sample_groups: dict[str, list[str]] = {}
+        daily_run_id: str | None = None
+        if sample_mode:
+            raw_daily = payload.get("dailyRunId")
+            if raw_daily is not None:
+                if not isinstance(raw_daily, str) or not raw_daily.strip():
+                    raise ResidentError("dailyRunId 必须是非空字符串")
+                raw = self.store.get_simulation(raw_daily.strip())
+                if raw is None:
+                    raise ResidentError("日常样本任务不存在：" + raw_daily[:80])
+                run_row = raw["run"]
+                if run_row.get("scenario_id") != "daily-readonly":
+                    raise ResidentError("只能沿用日常只读活跃任务的样本")
+                if run_row.get("status") not in {"completed", "stopped", "failed"}:
+                    raise ResidentError("日常任务尚未结束，不能沿用其样本")
+                daily_run_id = str(run_row["id"])
+            else:
+                row = self.store.latest_finished_simulation("daily-readonly")
+                if row is None:
+                    raise ResidentError("还没有已完成的日常只读活跃任务，无法沿用日常样本")
+                raw = self.store.get_simulation(str(row["id"]))
+                daily_run_id = str(row["id"])
+            users = raw.get("users", []) if raw else []
+            if not users:
+                raise ResidentError("最近日常样本为空，无法沿用")
+            if len(users) > MODULE_LIMITS["maxAccounts"]:
+                raise ResidentError(f"最近日常样本有 {len(users)} 人，超过常驻上限 64；请改用自定义账号或先将日常样本调小")
+            try:
+                sample_config = json.loads((raw or {}).get("run", {}).get("config_json") or "{}") if raw else {}
+            except Exception:
+                sample_config = {}
+            fallback_modules: dict[str, str] = {}
+            for module_cfg in sample_config.get("modules", []) if isinstance(sample_config.get("modules"), list) else []:
+                if isinstance(module_cfg, dict):
+                    for uid in module_cfg.get("userIds", []) if isinstance(module_cfg.get("userIds"), list) else []:
+                        fallback_modules[str(uid)] = str(module_cfg.get("moduleId") or "")
+            seen_sample_users: set[str] = set()
+            unavailable: list[str] = []
+            for user in users:
+                uid = str(user.get("user_id") or "")
+                if not uid or uid in seen_sample_users:
+                    continue
+                seen_sample_users.add(uid)
+                mid = str(user.get("module_id") or fallback_modules.get(uid) or "")
+                if mid not in modules_by_id:
+                    raise ResidentError("日常样本缺少有效的许可模块归属，不能按模块沿用；请先运行模块模式日常任务")
+                if uid not in accounts_by_id or uid not in layer_by_uid:
+                    unavailable.append(uid)
+                    continue
+                sample_groups.setdefault(mid, []).append(uid)
+            if unavailable:
+                raise ResidentError("日常样本中有账号已不可模拟，请重新抽样或改用自定义账号")
+        normalized: list[dict[str, Any]] = []
+        seen_modules: set[str] = set()
+        seen_users: set[str] = set()
+        total_users = 0
+        total_concurrency = 0
+        for index, item in enumerate(raw_modules, start=1):
+            if not isinstance(item, dict):
+                raise ResidentError(f"常驻 modules 第 {index} 项必须是对象")
+            raw_mid = item.get("moduleId")
+            if not isinstance(raw_mid, str) or raw_mid.strip() not in modules_by_id:
+                raise ResidentError(f"常驻 modules 第 {index} 项的 moduleId 无效：" + str(raw_mid)[:80])
+            mid = raw_mid.strip()
+            module = modules_by_id[mid]
+            name = str(module["name"])
+            if mid in seen_modules:
+                raise ResidentError("常驻 modules 不能重复配置同一模块：" + name)
+            seen_modules.add(mid)
+            raw_macro_ids = item.get("macroIds")
+            if not isinstance(raw_macro_ids, list) or not raw_macro_ids or any(not isinstance(value, str) or not value.strip() for value in raw_macro_ids):
+                raise ResidentError(f"常驻模块「{name}」的 macroIds 必须是非空字符串数组")
+            macro_ids = [value.strip() for value in raw_macro_ids]
+            if len(set(macro_ids)) != len(macro_ids):
+                raise ResidentError(f"常驻模块「{name}」的 macroIds 不能包含重复宏")
+            bad = [macro_id for macro_id in macro_ids if macro_id not in CALIBRATED_MACRO_IDS]
+            if bad:
+                raise ResidentError("常驻只允许已校准的 G0/P0/P1 只读宏（P2 仅日常可用）；模块「" + name + "」包含未备案宏：" + ", ".join(bad[:3]))
+            info_by_id = {macro["id"]: macro_module(macro["id"]) for macro in BUSINESS_MACROS}
+            wrong_module = [macro_id for macro_id in macro_ids if (info_by_id.get(macro_id) or {}).get("moduleId") != mid]
+            if wrong_module:
+                raise ResidentError(f"常驻模块「{name}」的 macroIds 包含不属于该模块的已校准宏：" + ", ".join(wrong_module[:3]))
+            if len(macro_ids) < 2:
+                raise ResidentError(f"常驻每个模块至少选择 2 个已校准只读宏，确保同一账号连续两次不重复；模块「{name}」当前仅 {len(macro_ids)} 个")
+            concurrency = item.get("concurrency")
+            if isinstance(concurrency, bool) or not isinstance(concurrency, int):
+                raise ResidentError(f"常驻模块「{name}」的 concurrency 必须是整数")
+            if sample_mode:
+                if mid not in sample_groups:
+                    raise ResidentError(f"沿用日常样本时账号/模块归属已锁定，模块「{name}」不在样本中")
+                user_ids = list(sample_groups[mid])
+            else:
+                raw_user_ids = item.get("userIds")
+                if not isinstance(raw_user_ids, list) or not raw_user_ids or any(not isinstance(uid, str) or not uid.strip() for uid in raw_user_ids):
+                    raise ResidentError(f"常驻模块「{name}」的 userIds 必须是非空字符串数组")
+                user_ids = [uid.strip() for uid in raw_user_ids]
+                if len(set(user_ids)) != len(user_ids):
+                    raise ResidentError(f"常驻模块「{name}」的 userIds 不能重复")
+                duplicated = [uid for uid in user_ids if uid in seen_users]
+                if duplicated:
+                    raise ResidentError("常驻账号只能属于一个模块，以下账号被重复分配：" + ", ".join(duplicated[:3]))
+                unavailable_custom = [uid for uid in user_ids if uid not in accounts_by_id or uid not in layer_by_uid]
+                if unavailable_custom:
+                    raise ResidentError("常驻指定账号中有不可模拟或未授权账号：" + ", ".join(unavailable_custom[:3]))
+            if concurrency < 1 or concurrency > len(user_ids):
+                raise ResidentError(f"常驻模块「{name}」的并发数必须在 1–{len(user_ids)} 之间（不超过该模块账号数）")
+            seen_users.update(user_ids)
+            total_users += len(user_ids)
+            total_concurrency += concurrency
+            normalized.append({
+                "moduleId": mid, "moduleName": name, "macroIds": macro_ids, "macroCount": len(macro_ids),
+                "userIds": user_ids, "userCount": len(user_ids), "concurrency": concurrency,
+            })
+        if sample_mode:
+            missing = [mid for mid in sample_groups if mid not in seen_modules]
+            if missing:
+                raise ResidentError("沿用日常样本时账号/模块归属已锁定，不能遗漏样本模块：" + ", ".join(str(modules_by_id[mid]["name"]) for mid in missing))
+        if total_users < 1 or total_users > MODULE_LIMITS["maxAccounts"]:
+            raise ResidentError(f"常驻账号池必须是 1–{MODULE_LIMITS['maxAccounts']} 个账号（当前 {total_users}）")
+        if total_concurrency > MODULE_LIMITS["maxConcurrencyTotal"]:
+            raise ResidentError(f"各模块并发数合计不能超过 {MODULE_LIMITS['maxConcurrencyTotal']}（当前 {total_concurrency}）")
+        return normalized, source, daily_run_id
+
+    def _start_modules(self, payload: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+        modules_cfg, source, daily_run_id = self._resolve_modules_config(payload, state)
+        raw_seed = payload.get("seed")
+        if raw_seed is None or raw_seed == "":
+            seed = secrets.randbelow(2_147_483_647)
+        elif isinstance(raw_seed, bool) or not isinstance(raw_seed, int) or raw_seed < 0 or raw_seed > 2_147_483_647:
+            raise ResidentError("seed 必须是 0–2147483647 的整数")
+        else:
+            seed = raw_seed
+        rng = random.Random(seed)
+        layer_by_uid = {uid: layer for layer in ACTIVE_LAYERS for uid in state["eligibleLayers"][layer]}
+        macro_by_id = {macro["id"]: macro for macro in BUSINESS_MACROS}
+        pool_size = sum(int(module["userCount"]) for module in modules_cfg)
+        total_concurrency = sum(int(module["concurrency"]) for module in modules_cfg)
+        original_max = int(self.runner.max_browsers)
+        target_max = max(original_max, pool_size)
+        raised = target_max > original_max
+        resident_id = "res-" + uuid.uuid4().hex[:12]
+        title_raw = payload.get("title")
+        title = title_raw.strip()[:60] if isinstance(title_raw, str) and title_raw.strip() else "常驻活跃"
+        selected: list[dict[str, Any]] = []
+        accounts_payload: list[dict[str, Any]] = []
+        created_runs: list[str] = []
+        module_by_user: dict[str, dict[str, Any]] = {}
+        union_ids: list[str] = []
+        for module in modules_cfg:
+            for macro_id in module["macroIds"]:
+                if macro_id not in union_ids:
+                    union_ids.append(macro_id)
+            for uid in module["userIds"]:
+                account = self.runner._require_account(uid)
+                run_id = "run-" + uuid.uuid4().hex[:16]
+                self.store.create_run(run_id, uid, account.role, "[常驻活跃] " + title)
+                created_runs.append(run_id)
+                selected.append({
+                    "account": account, "userId": uid, "layer": layer_by_uid[uid],
+                    "moduleId": module["moduleId"], "moduleName": module["moduleName"],
+                })
+                assignment = {"moduleId": module["moduleId"], "moduleName": module["moduleName"]}
+                module_by_user[uid] = assignment
+                accounts_payload.append({
+                    "userId": uid, "role": account.role, "layer": layer_by_uid[uid], "runId": run_id,
+                    "moduleId": module["moduleId"], "moduleName": module["moduleName"],
+                })
+        config = {
+            "moduleMode": True, "modules": modules_cfg, "accountModules": module_by_user,
+            "macroIds": union_ids, "macroCount": len(union_ids),
+            "accountSource": source, "dailyRunId": daily_run_id,
+            "poolSize": pool_size, "onlineAccounts": pool_size, "concurrencyTotal": total_concurrency,
+            "seed": seed, "intervalRangeMs": [self.interval_range_ms[0], self.interval_range_ms[1]],
+            "initialOffsetMaxMs": self.initial_offset_max_ms, "reentryOffsetMaxMs": self.reentry_offset_max_ms,
+            "originalMaxBrowsers": original_max, "raisedMaxBrowsers": raised,
+        }
+        applied = False
+        try:
+            if raised:
+                self._set_max_browsers_value(target_max)
+                applied = True
+            self.store.create_resident_run(resident_id, title=title, config=config, accounts=accounts_payload)
+        except Exception:
+            if applied:
+                try:
+                    self._set_max_browsers_value(original_max)
+                except Exception:
+                    LOGGER.exception("failed to restore max browsers after resident module start failure")
+            for run_id in created_runs:
+                try:
+                    self.store.finish_run(run_id, "failed", error="常驻启动失败")
+                except Exception:
+                    LOGGER.exception("failed to close backing run %s after resident start failure", run_id)
+            raise
+        flat_macros = [macro_by_id[mid] for mid in union_ids if mid in macro_by_id]
+        control = _ResidentControl(
+            resident_id, original_max_browsers=original_max, pool_size=pool_size, raised_max_browsers=raised,
+            macros=flat_macros, module_mode=True, modules=modules_cfg, module_by_user=module_by_user,
+            module_semaphores={module["moduleId"]: threading.BoundedSemaphore(int(module["concurrency"])) for module in modules_cfg},
+            login_gate=self.login_gate,
+        )
+        control.module_macros = {module["moduleId"]: [macro_by_id[mid] for mid in module["macroIds"]] for module in modules_cfg}
+        self._controls[resident_id] = control
+        coordinator = threading.Thread(target=self._coordinate, args=(resident_id, control, selected), name="resident-" + resident_id, daemon=True)
+        control.coordinator = coordinator
+        with self.runner._state_lock:
+            self.runner._threads.add(coordinator)
+        coordinator.start()
+        return self.snapshot(resident_id)
+
+
+    def start(self, payload: Any) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ResidentError("请求体必须是 JSON 对象")
+        with self._lock:
+            if self.store.active_resident_run() is not None:
+                raise ResidentError("已有常驻活跃在运行，请先停止后再启动")
+            if self.store.has_active_simulation():
+                raise ResidentError("有运行中的一次性模拟或隔离写入实验，请先停止后再启动常驻活跃")
+            state = self.simulations._profile_state()
+            if "modules" in payload:
+                return self._start_modules(payload, state)
+            macros = self._validated_macros(payload)
+            raw_seed = payload.get("seed")
+            if raw_seed is None or raw_seed == "":
+                seed = secrets.randbelow(2_147_483_647)
+            elif isinstance(raw_seed, bool) or not isinstance(raw_seed, int) or raw_seed < 0 or raw_seed > 2_147_483_647:
+                raise ResidentError("seed 必须是 0–2147483647 的整数")
+            else:
+                seed = raw_seed
+            rng = random.Random(seed)
+            selected, source, daily_run_id = self._select_accounts(payload, state, rng)
+            pool_size = len(selected)
+            original_max = int(self.runner.max_browsers)
+            raised = pool_size > original_max
+            resident_id = "res-" + uuid.uuid4().hex[:12]
+            title_raw = payload.get("title")
+            title = title_raw.strip()[:60] if isinstance(title_raw, str) and title_raw.strip() else "常驻活跃"
+            created_runs: list[str] = []
+            accounts_payload: list[dict[str, Any]] = []
+            for item in selected:
+                run_id = "run-" + uuid.uuid4().hex[:16]
+                self.store.create_run(run_id, item["userId"], item["account"].role, "[常驻活跃] " + title)
+                created_runs.append(run_id)
+                accounts_payload.append({"userId": item["userId"], "role": item["account"].role, "layer": item["layer"], "runId": run_id})
+            config = {
+                "macroIds": [macro["id"] for macro in macros], "macroCount": len(macros),
+                "accountSource": source, "dailyRunId": daily_run_id, "poolSize": pool_size, "seed": seed,
+                "intervalRangeMs": [self.interval_range_ms[0], self.interval_range_ms[1]],
+                "initialOffsetMaxMs": self.initial_offset_max_ms,
+                "originalMaxBrowsers": original_max, "raisedMaxBrowsers": raised,
+            }
+            applied = False
+            try:
+                if raised:
+                    self._set_max_browsers_value(pool_size)
+                    applied = True
+                self.store.create_resident_run(resident_id, title=title, config=config, accounts=accounts_payload)
+            except Exception:
+                if applied:
+                    try:
+                        self._set_max_browsers_value(original_max)
+                    except Exception:
+                        LOGGER.exception("failed to restore max browsers after resident start failure")
+                for run_id in created_runs:
+                    try:
+                        self.store.finish_run(run_id, "failed", error="常驻启动失败")
+                    except Exception:
+                        LOGGER.exception("failed to close backing run %s after resident start failure", run_id)
+                raise
+            control = _ResidentControl(resident_id, original_max_browsers=original_max, pool_size=pool_size, raised_max_browsers=raised, macros=macros)
+            self._controls[resident_id] = control
+            coordinator = threading.Thread(target=self._coordinate, args=(resident_id, control, selected), name="resident-" + resident_id, daemon=True)
+            control.coordinator = coordinator
+            with self.runner._state_lock:
+                self.runner._threads.add(coordinator)
+            coordinator.start()
+            return self.snapshot(resident_id)
+
+    # -- control --------------------------------------------------------------
+    def _require_control(self, resident_id: str) -> tuple[dict[str, Any], _ResidentControl | None]:
+        raw = self.store.get_resident_run(resident_id)
+        if raw is None:
+            raise LookupError("常驻活跃任务不存在：" + resident_id)
+        with self._lock:
+            return raw, self._controls.get(resident_id)
+
+    def pause(self, resident_id: str) -> dict[str, Any]:
+        raw, control = self._require_control(resident_id)
+        status = raw["run"]["status"]
+        if status == "paused":
+            return self.snapshot(resident_id)
+        if status != "running" or control is None:
+            raise ResidentError("该常驻任务当前不可暂停")
+        control.run_event.clear()
+        self.store.update_resident_run(resident_id, status="paused")
+        return self.snapshot(resident_id)
+
+    def resume(self, resident_id: str) -> dict[str, Any]:
+        raw, control = self._require_control(resident_id)
+        status = raw["run"]["status"]
+        if status == "running":
+            return self.snapshot(resident_id)
+        if status != "paused" or control is None:
+            raise ResidentError("该常驻任务当前不可继续")
+        self.store.update_resident_run(resident_id, status="running")
+        control.run_event.set()
+        return self.snapshot(resident_id)
+
+    def resume_account(self, resident_id: str, user_id: str) -> dict[str, Any]:
+        raw, control = self._require_control(resident_id)
+        run_status = raw["run"]["status"]
+        if run_status not in ACTIVE_STATUSES or control is None:
+            raise ResidentError("常驻已停止，不能恢复账号")
+        row = next((item for item in raw["accounts"] if item["user_id"] == user_id), None)
+        if row is None:
+            raise ResidentError("账号不在当前常驻账号池中")
+        if control.module_mode:
+            if run_status == "paused":
+                raise ResidentError("常驻已暂停，请先继续任务后再恢复账号")
+            if run_status != "running":
+                raise ResidentError("该常驻任务当前不可恢复账号")
+            if row["status"] in {"active", "starting"}:
+                return self.snapshot(resident_id)
+            assignment = control.module_by_user.get(user_id) or {}
+            module_id = assignment.get("moduleId") or row.get("module_id")
+            module_name = assignment.get("moduleName") or row.get("module_name")
+            if not module_id or module_id not in control.module_semaphores:
+                raise ResidentError("恢复账号失败：未找到其许可模块归属")
+            with control.workers_lock:
+                previous_worker = control.workers.get(user_id)
+            if previous_worker is not None and previous_worker.is_alive() and previous_worker is not threading.current_thread():
+                previous_worker.join(timeout=max(0.0, float(self.resume_join_timeout_s)))
+            if previous_worker is not None and previous_worker.is_alive():
+                # The old worker may still be closing its failed session; do not mutate state or lie with "starting".
+                raise ResidentError("账号旧任务仍在收尾退出，请稍后重试恢复")
+            with control.state_lock:
+                control.login_attempts.pop(user_id, None)
+                control.login_stage.pop(user_id, None)
+            short_offset_ms = random.uniform(0, float(max(0, min(self.initial_offset_max_ms, self.reentry_offset_max_ms))))
+            self.store.update_resident_account(
+                resident_id, user_id, status="starting", error=None, next_due_at=None, finished_at=None,
+            )
+            item = {
+                "userId": user_id, "account": self.runner._require_account(user_id), "layer": row["layer"],
+                "runId": row.get("run_id") or self._backing_run_for(resident_id, user_id),
+                "moduleId": module_id, "moduleName": module_name, "firstOffsetMs": short_offset_ms,
+            }
+            if not self._spawn_worker(resident_id, control, item, control.macros):
+                self._mark_needs_attention(resident_id, user_id, "账号旧任务仍在收尾退出，请稍后重试恢复", close_session=False)
+                raise ResidentError("账号旧任务仍在收尾退出，请稍后重试恢复")
+            return self.snapshot(resident_id)
+        if row["status"] == "active":
+            return self.snapshot(resident_id)
+        interval_ms = random.uniform(self.interval_range_ms[0], self.interval_range_ms[1])
+        due = time.time() + interval_ms / 1000.0
+        self.store.update_resident_account(resident_id, user_id, status="active", error=None, next_due_at=_iso_at(due), finished_at=None)
+        item = {"userId": user_id, "account": self.runner._require_account(user_id), "layer": row["layer"], "runId": row.get("run_id") or "", "runStatus": run_status}
+        self._spawn_worker(resident_id, control, item, control.macros)
+        return self.snapshot(resident_id)
+
+    def stop(self, resident_id: str) -> dict[str, Any]:
+        raw, control = self._require_control(resident_id)
+        if raw["run"]["status"] in TERMINAL_STATUSES and control is None:
+            return self.snapshot(resident_id)
+        if control is not None:
+            control.stop_event.set()
+            control.run_event.set()
+            # Closing idle/active sessions wakes in-flight worker calls and releases browser slots promptly.
+            for account in raw["accounts"]:
+                try:
+                    self.runner.close_session(account["user_id"])
+                except Exception:
+                    LOGGER.exception("failed to close resident session for %s during stop", account.get("user_id"))
+            control.done_event.wait(timeout=20)
+        else:
+            # no live coordinator (e.g. recovery edge): finalize directly
+            ts = now_iso()
+            self.store.update_resident_run(resident_id, status="stopped", finished_at=ts)
+        return self.snapshot(resident_id)
+
+    def close(self) -> None:
+        for resident_id in list(self._controls.keys()):
+            try:
+                self.stop(resident_id)
+            except Exception:
+                LOGGER.exception("failed to stop resident run %s during shutdown", resident_id)
+
+    # -- coordinator / account workers ---------------------------------------
+    def _spawn_worker(self, resident_id: str, control: _ResidentControl, item: dict[str, Any], macros: list[dict[str, Any]]) -> bool:
+        user_id = item["userId"]
+        with control.workers_lock:
+            existing = control.workers.get(user_id)
+            if existing is not None and existing.is_alive():
+                return False
+            thread = threading.Thread(
+                target=self._module_account_worker if control.module_mode else self._account_worker,
+                args=(resident_id, control, item, macros), name=f"resident-{resident_id}-{user_id}", daemon=True,
+            )
+            control.workers[user_id] = thread
+        with self.runner._state_lock:
+            self.runner._threads.add(thread)
+        thread.start()
+        return True
+
+    def _coordinate(self, resident_id: str, control: _ResidentControl, selected: list[dict[str, Any]]) -> None:
+        current_thread = threading.current_thread()
+        try:
+            for item in selected:
+                item_with_run = {**item, "runId": self._backing_run_for(resident_id, item["userId"])}
+                self._spawn_worker(resident_id, control, item_with_run, control.macros)
+            while not control.stop_event.wait(0.5):
+                pass
+        except Exception:
+            LOGGER.exception("resident coordinator failed for %s", resident_id)
+            try:
+                self.store.update_resident_run(resident_id, status="failed", finished_at=now_iso(), error="常驻调度器异常停止")
+            except Exception:
+                LOGGER.exception("failed to mark resident failed")
+        finally:
+            control.stop_event.set()
+            control.run_event.set()
+            deadline = time.time() + 15.0
+            while time.time() < deadline:
+                with control.workers_lock:
+                    alive = [thread for thread in control.workers.values() if thread.is_alive()]
+                if not alive:
+                    break
+                for thread in alive:
+                    thread.join(timeout=0.2)
+            for item in selected:
+                try:
+                    self.runner.close_session(item["userId"])
+                except Exception:
+                    LOGGER.exception("failed to close resident session %s", item["userId"])
+            ts = now_iso()
+            try:
+                raw = self.store.get_resident_run(resident_id)
+                if raw is not None:
+                    for account in raw["accounts"]:
+                        uid = account["user_id"]
+                        try:
+                            self.store.update_resident_account(resident_id, uid, status="stopped", next_due_at=None, finished_at=ts)
+                        except Exception:
+                            LOGGER.exception("failed to finalize resident account %s", uid)
+                        backing = account.get("run_id")
+                        if backing:
+                            try:
+                                self.store.finish_run(backing, "stopped")
+                            except Exception:
+                                LOGGER.exception("failed to finish resident backing run %s", backing)
+                self.store.update_resident_run(resident_id, status="stopped", finished_at=ts)
+            except Exception:
+                LOGGER.exception("failed to finalize resident run %s", resident_id)
+            if control.raised_max_browsers:
+                try:
+                    self._set_max_browsers_value(control.original_max_browsers)
+                except Exception:
+                    LOGGER.exception("failed to restore max browsers after resident stop")
+            with self._lock:
+                self._controls.pop(resident_id, None)
+            control.done_event.set()
+            with self.runner._state_lock:
+                self.runner._threads.discard(current_thread)
+
+    def _backing_run_for(self, resident_id: str, user_id: str) -> str:
+        raw = self.store.get_resident_run(resident_id)
+        if raw:
+            for account in raw["accounts"]:
+                if account["user_id"] == user_id and account.get("run_id"):
+                    return str(account["run_id"])
+        return ""
+
+    def _next_step_index(self, run_id: str) -> int:
+        try:
+            steps = self.store.list_steps(run_id)
+            return max((int(step.get("stepIndex") or 0) for step in steps), default=-1) + 1
+        except Exception:
+            return 0
+
+    def _login(self, run_id: str, account: Any, session_id: str, step_index: int, resident_id: str) -> dict[str, Any]:
+        result = self.runner._run_logged_step(
+            run_id, account, session_id, step_index, "登录目标系统", self.runner._login_code(account),
+            is_login=True, meta={"source": "resident_login", "residentRunId": resident_id},
+        )
+        if result.get("ok") is True:
+            with self.runner._state_lock:
+                self.runner._authenticated.add(session_id)
+        return result
+
+    def _mark_needs_attention(self, resident_id: str, user_id: str, error: str, *, close_session: bool = True) -> None:
+        message = str(error or "需要人工处理")[:500]
+        try:
+            self.store.update_resident_account(resident_id, user_id, status="needs_attention", error=message, next_due_at=None)
+        except Exception:
+            LOGGER.exception("failed to mark resident account %s needs_attention", user_id)
+        if close_session:
+            try:
+                self.runner.close_session(user_id)
+            except Exception:
+                LOGGER.exception("failed to close session for resident account %s", user_id)
+
+    def _execute_activity(self, resident_id: str, control: _ResidentControl, account: Any, user_id: str, layer: str,
+                          run_id: str, session_id: str, macro: dict[str, Any], step_cursor: int) -> dict[str, Any]:
+        steps_used = 0
+        auto_login_attempted = False
+        info: dict[str, Any] = {}
+
+        def run_step(title: str, code: str, *, is_login: bool = False) -> dict[str, Any]:
+            nonlocal steps_used
+            meta = {"source": "resident", "residentRunId": resident_id, "macroId": macro["id"], "macroTitle": macro["title"], "userLayer": layer}
+            if is_login:
+                meta = {"source": "resident_login", "residentRunId": resident_id}
+            result = self.runner._run_logged_step(run_id, account, session_id, step_cursor + steps_used, title, code, is_login=is_login, meta=meta)
+            steps_used += 1
+            if is_login and result.get("ok") is True:
+                with self.runner._state_lock:
+                    self.runner._authenticated.add(session_id)
+            return result
+
+        while True:
+            if not control.run_event.is_set() and not control.stop_event.is_set():
+                # pause can be called while a step is in-flight; finish current step and let the worker wait next round.
+                pass
+            current_session = session_id
+            if self.runner._needs_login(account, current_session) and not auto_login_attempted:
+                auto_login_attempted = True
+                login_result = run_step("登录目标系统", self.runner._login_code(account), is_login=True)
+                if login_result.get("ok") is not True:
+                    return {"ok": False, "error": str(login_result.get("error") or "登录失败")[:500], "durationMs": int(login_result.get("durationMs") or 0), "stepsUsed": steps_used, "needsAttention": True}
+            result = run_step(macro["title"], str(macro.get("code") or ""))
+            duration = int(result.get("durationMs") or 0)
+            if result.get("ok") is True:
+                return {"ok": True, "error": None, "durationMs": duration, "stepsUsed": steps_used, "needsAttention": False}
+            error = str(result.get("error") or "常驻活动执行失败")[:500]
+            if MANUAL_CHALLENGE_RE.search(error):
+                return {"ok": False, "error": error, "durationMs": duration, "stepsUsed": steps_used, "needsAttention": True}
+            if _looks_like_login_error(error):
+                if not auto_login_attempted:
+                    auto_login_attempted = True
+                    login_result = run_step("登录目标系统", self.runner._login_code(account), is_login=True)
+                    if login_result.get("ok") is not True:
+                        return {"ok": False, "error": str(login_result.get("error") or "登录失败")[:500], "durationMs": int(login_result.get("durationMs") or 0), "stepsUsed": steps_used, "needsAttention": True}
+                    continue
+                return {"ok": False, "error": error, "durationMs": duration, "stepsUsed": steps_used, "needsAttention": True}
+            return {"ok": False, "error": error, "durationMs": duration, "stepsUsed": steps_used, "needsAttention": False}
+
+    def _account_worker(self, resident_id: str, control: _ResidentControl, item: dict[str, Any], macros: list[dict[str, Any]]) -> None:
+        user_id = str(item["userId"])
+        account = item["account"]
+        layer = str(item.get("layer") or "")
+        run_id = str(item.get("runId") or self._backing_run_for(resident_id, user_id))
+        current_thread = threading.current_thread()
+        try:
+            with self.runner._user_lock(user_id):
+                if control.stop_event.is_set():
+                    return
+                raw = self.store.get_resident_run(resident_id)
+                if raw is None:
+                    return
+                row = next((a for a in raw["accounts"] if a["user_id"] == user_id), None)
+                if row is None:
+                    return
+                try:
+                    self.store.mark_run_running(run_id)
+                except Exception:
+                    LOGGER.exception("failed to mark resident backing run running %s", run_id)
+                try:
+                    session = self.runner.open_session(user_id)
+                except Exception as error:
+                    self._mark_needs_attention(resident_id, user_id, str(error), close_session=False)
+                    return
+                session_id = str(session["sessionId"])
+                if self.runner._needs_login(account, session_id):
+                    login_result = self._login(run_id, account, session_id, self._next_step_index(run_id), resident_id)
+                    if login_result.get("ok") is not True:
+                        self._mark_needs_attention(resident_id, user_id, str(login_result.get("error") or "登录失败"), close_session=True)
+                        return
+                due_ts = _parse_iso(row.get("next_due_at"))
+                if due_ts is None:
+                    due_ts = time.time() + random.uniform(0, self.initial_offset_max_ms / 1000.0)
+                self.store.update_resident_account(resident_id, user_id, status="active", error=None, next_due_at=_iso_at(due_ts))
+                last_macro_id = row.get("last_macro_id")
+                while not control.stop_event.is_set():
+                    # wait while global paused
+                    while not control.stop_event.is_set() and not control.run_event.is_set():
+                        control.run_event.wait(0.2)
+                    if control.stop_event.is_set():
+                        break
+                    # wait until due, respecting pause and stop
+                    while not control.stop_event.is_set():
+                        if not control.run_event.is_set():
+                            control.run_event.wait(0.2)
+                            continue
+                        remaining = due_ts - time.time()
+                        if remaining <= 0:
+                            break
+                        control.run_event.wait(min(remaining, self.poll_seconds))
+                    if control.stop_event.is_set():
+                        break
+                    if not control.run_event.is_set():
+                        continue
+                    raw_now = self.store.get_resident_run(resident_id)
+                    if raw_now is None or raw_now["run"]["status"] in TERMINAL_STATUSES:
+                        break
+                    # if session was closed unexpectedly, reopen and login once
+                    if self.runner.session_for(user_id) is None:
+                        try:
+                            session = self.runner.open_session(user_id)
+                            session_id = str(session["sessionId"])
+                        except Exception as error:
+                            self._mark_needs_attention(resident_id, user_id, str(error), close_session=False)
+                            return
+                        if self.runner._needs_login(account, session_id):
+                            login_result = self._login(run_id, account, session_id, self._next_step_index(run_id), resident_id)
+                            if login_result.get("ok") is not True:
+                                self._mark_needs_attention(resident_id, user_id, str(login_result.get("error") or "登录失败"), close_session=True)
+                                return
+                    if not macros:
+                        break
+                    macro = self._choose_macro(macros, last_macro_id)
+                    scheduled_at = _iso_at(due_ts)
+                    started_at = now_iso()
+                    activity_id = self.store.start_resident_activity(
+                        resident_id, user_id=user_id, run_id=run_id, macro_id=macro["id"], title=macro["title"],
+                        scheduled_at=scheduled_at, started_at=started_at,
+                    )
+                    step_cursor = self._next_step_index(run_id)
+                    outcome = self._execute_activity(resident_id, control, account, user_id, layer, run_id, session_id, macro, step_cursor)
+                    finished_at = now_iso()
+                    latest = self.store.get_resident_run(resident_id)
+                    latest_row = next((a for a in (latest or {}).get("accounts", []) if a["user_id"] == user_id), row)
+                    completed_count = int(latest_row.get("activities_completed") or 0)
+                    failed_count = int(latest_row.get("activities_failed") or 0)
+                    detail = {"residentRunId": resident_id, "macroId": macro["id"], "layer": layer}
+                    if outcome["ok"]:
+                        completed_count += 1
+                        self.store.finish_resident_activity(activity_id, status="completed", finished_at=finished_at, duration_ms=int(outcome.get("durationMs") or 0), detail=detail)
+                        last_macro_id = macro["id"]
+                        due_ts = time.time() + random.uniform(self.interval_range_ms[0], self.interval_range_ms[1]) / 1000.0
+                        self.store.update_resident_account(
+                            resident_id, user_id, status="active", error=None, activities_completed=completed_count, activities_failed=failed_count,
+                            last_activity_at=finished_at, last_macro_id=macro["id"], last_macro_title=macro["title"], last_result="completed",
+                            next_due_at=_iso_at(due_ts),
+                        )
+                    else:
+                        failed_count += 1
+                        error = str(outcome.get("error") or "常驻活动执行失败")[:500]
+                        detail["error"] = error
+                        self.store.finish_resident_activity(activity_id, status="failed", finished_at=finished_at, duration_ms=int(outcome.get("durationMs") or 0), error=error, detail=detail)
+                        self.store.update_resident_account(
+                            resident_id, user_id, activities_completed=completed_count, activities_failed=failed_count,
+                            last_activity_at=finished_at, last_macro_id=macro["id"], last_macro_title=macro["title"], last_result="failed",
+                            error=error,
+                        )
+                        if outcome.get("needsAttention"):
+                            self._mark_needs_attention(resident_id, user_id, error, close_session=True)
+                            return
+                        last_macro_id = macro["id"]
+                        due_ts = time.time() + random.uniform(self.interval_range_ms[0], self.interval_range_ms[1]) / 1000.0
+                        self.store.update_resident_account(resident_id, user_id, status="active", error=error, next_due_at=_iso_at(due_ts))
+                    if control.stop_event.is_set():
+                        break
+        except Exception as error:
+            LOGGER.exception("resident account worker crashed for %s", user_id)
+            self._mark_needs_attention(resident_id, user_id, str(error), close_session=True)
+        finally:
+            with control.workers_lock:
+                if control.workers.get(user_id) is current_thread:
+                    control.workers.pop(user_id, None)
+            with self.runner._state_lock:
+                self.runner._threads.discard(current_thread)
+
+    # -- snapshots / audit ----------------------------------------------------
+    def _wait_module_backoff(self, control: _ResidentControl, seconds: float) -> str:
+        deadline = time.monotonic() + max(0.0, seconds)
+        while True:
+            if control.stop_event.is_set():
+                return "stop"
+            if not control.run_event.is_set():
+                control.run_event.wait(0.05)
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return "run"
+            if control.stop_event.wait(min(0.05, remaining)):
+                return "stop"
+
+    def _module_login(self, resident_id: str, control: _ResidentControl, item: dict[str, Any]) -> dict[str, Any]:
+        """Cold open+login under K=2 gate; one transient retry on a clean session after 2–5s outside the gate."""
+        user_id = str(item["userId"])
+        account = item["account"]
+        run_id = str(item.get("runId") or self._backing_run_for(resident_id, user_id))
+        attempts = 0
+        while True:
+            attempts += 1
+            stage = "open_session"
+            message = ""
+            with control.login_gate:
+                if control.stop_event.is_set():
+                    return {"ok": False, "stopped": True, "sessionId": None, "attempts": attempts}
+                try:
+                    session = self.runner.open_session(user_id)
+                    session_id = str(session["sessionId"])
+                    if not self.runner._needs_login(account, session_id):
+                        with control.state_lock:
+                            control.login_attempts[user_id] = attempts
+                            control.login_stage[user_id] = "ready"
+                        return {"ok": True, "stopped": False, "sessionId": session_id, "attempts": attempts}
+                    stage = "login"
+                    with control.state_lock:
+                        control.login_attempts[user_id] = attempts
+                        control.login_stage[user_id] = stage
+                    if control.stop_event.is_set():
+                        return {"ok": False, "stopped": True, "sessionId": None, "attempts": attempts}
+                    result = self.runner._run_logged_step(
+                        run_id, account, session_id, self._next_step_index(run_id), "登录目标系统", self.runner._login_code(account),
+                        is_login=True, meta={"source": "resident_login", "residentRunId": resident_id, "loginAttempt": attempts},
+                    )
+                    if result.get("ok") is True:
+                        with self.runner._state_lock:
+                            self.runner._authenticated.add(session_id)
+                        with control.state_lock:
+                            control.login_attempts[user_id] = attempts
+                            control.login_stage[user_id] = "authenticated"
+                        return {"ok": True, "stopped": False, "sessionId": session_id, "attempts": attempts}
+                    message = str(result.get("error") or "登录失败")[:500]
+                except Exception as error:
+                    message = str(error)[:500]
+            transient = is_transient_login_error(message)
+            if not transient or attempts >= LOGIN_MAX_ATTEMPTS:
+                full_error = f"登录失败（共尝试 {attempts} 次，最后阶段：{stage}）：{message}"[:500]
+                with control.state_lock:
+                    control.login_attempts[user_id] = attempts
+                    control.login_stage[user_id] = stage
+                self._mark_needs_attention(resident_id, user_id, full_error, close_session=True)
+                return {"ok": False, "stopped": False, "sessionId": None, "attempts": attempts, "error": full_error}
+            # Transient pre-submit failure: stay starting, close the dirty session, release gate, back off, then retry clean.
+            with control.state_lock:
+                control.login_attempts[user_id] = attempts
+                control.login_stage[user_id] = "retry_backoff"
+            try:
+                self.runner.close_session(user_id)
+            except Exception:
+                LOGGER.exception("failed to close transient resident login session for %s", user_id)
+            try:
+                self.store.update_resident_account(resident_id, user_id, status="starting", error=None, next_due_at=None, finished_at=None)
+            except Exception:
+                LOGGER.exception("failed to mark resident account %s starting during retry", user_id)
+            low_ms, high_ms = self.login_backoff_range_ms
+            outcome = self._wait_module_backoff(control, random.uniform(float(low_ms), float(high_ms)) / 1000.0)
+            if outcome == "stop":
+                return {"ok": False, "stopped": True, "sessionId": None, "attempts": attempts}
+
+    def _module_account_worker(self, resident_id: str, control: _ResidentControl, item: dict[str, Any], macros: list[dict[str, Any]]) -> None:
+        user_id = str(item["userId"])
+        account = item["account"]
+        layer = str(item.get("layer") or "")
+        run_id = str(item.get("runId") or self._backing_run_for(resident_id, user_id))
+        current_thread = threading.current_thread()
+        assignment = control.module_by_user.get(user_id) or {}
+        module_id = str(assignment.get("moduleId") or item.get("moduleId") or "")
+        module_name = str(assignment.get("moduleName") or item.get("moduleName") or "")
+        module_macros = getattr(control, "module_macros", {}).get(module_id, [])
+        session_id: str | None = None
+        try:
+            with self.runner._user_lock(user_id):
+                if control.stop_event.is_set():
+                    return
+                if not module_macros:
+                    self._mark_needs_attention(resident_id, user_id, "所属功能模块没有可用常驻宏", close_session=False)
+                    return
+                jitter_ms = max(0, int(self.login_jitter_max_ms))
+                if jitter_ms > 0 and control.stop_event.wait(random.uniform(0, jitter_ms / 1000.0)):
+                    return
+                raw = self.store.get_resident_run(resident_id)
+                if raw is None:
+                    return
+                row = next((a for a in raw["accounts"] if a["user_id"] == user_id), None)
+                if row is None:
+                    return
+                try:
+                    self.store.mark_run_running(run_id)
+                except Exception:
+                    LOGGER.exception("failed to mark resident backing run running %s", run_id)
+                login_state = self._module_login(resident_id, control, item)
+                if control.stop_event.is_set() or login_state.get("stopped"):
+                    return
+                if not login_state.get("ok"):
+                    return
+                session_id = str(login_state["sessionId"])
+                first_offset_raw = item.get("firstOffsetMs")
+                if first_offset_raw is None:
+                    first_offset_ms = random.uniform(0, float(max(0, self.initial_offset_max_ms)))
+                else:
+                    first_offset_ms = float(first_offset_raw)
+                due_ts = time.time() + max(0.0, first_offset_ms) / 1000.0
+                self.store.update_resident_account(
+                    resident_id, user_id, status="active", error=None, next_due_at=_iso_at(due_ts), finished_at=None,
+                )
+                last_macro_id = row.get("last_macro_id")
+                while not control.stop_event.is_set():
+                    while not control.stop_event.is_set() and not control.run_event.is_set():
+                        control.run_event.wait(0.2)
+                    if control.stop_event.is_set():
+                        break
+                    while not control.stop_event.is_set():
+                        if not control.run_event.is_set():
+                            control.run_event.wait(0.2)
+                            continue
+                        remaining = due_ts - time.time()
+                        if remaining <= 0:
+                            break
+                        control.run_event.wait(min(remaining, self.poll_seconds))
+                    if control.stop_event.is_set():
+                        break
+                    if not control.run_event.is_set():
+                        continue
+                    raw_now = self.store.get_resident_run(resident_id)
+                    if raw_now is None or raw_now["run"]["status"] in TERMINAL_STATUSES:
+                        break
+                    existing = self.runner.session_for(user_id)
+                    needs_relogin = existing is None or self.runner._needs_login(account, str(existing.get("sessionId") or ""))
+                    if needs_relogin:
+                        if existing is not None:
+                            try:
+                                self.runner.close_session(user_id)
+                            except Exception:
+                                LOGGER.exception("failed to close stale resident session for %s", user_id)
+                        try:
+                            self.store.update_resident_account(resident_id, user_id, status="starting", error=None, next_due_at=None)
+                        except Exception:
+                            LOGGER.exception("failed to mark resident account %s starting before relogin", user_id)
+                        relogin = self._module_login(resident_id, control, item)
+                        if control.stop_event.is_set() or relogin.get("stopped"):
+                            break
+                        if not relogin.get("ok"):
+                            return
+                        session_id = str(relogin["sessionId"])
+                        due_ts = time.time()
+                        self.store.update_resident_account(resident_id, user_id, status="active", error=None, next_due_at=_iso_at(due_ts))
+                    macro = self._choose_macro(module_macros, last_macro_id)
+                    scheduled_at = _iso_at(due_ts)
+                    semaphore = control.module_semaphores[module_id]
+                    acquired = False
+                    while not control.stop_event.is_set():
+                        if not control.run_event.is_set():
+                            control.run_event.wait(0.2)
+                            continue
+                        if semaphore.acquire(timeout=0.05):
+                            acquired = True
+                            break
+                    if control.stop_event.is_set():
+                        if acquired:
+                            semaphore.release()
+                        break
+                    if not acquired:
+                        continue
+                    if not control.run_event.is_set():
+                        semaphore.release()
+                        continue
+                    activity_id: int | None = None
+                    started_at = now_iso()
+                    with control.state_lock:
+                        control.executing.add(user_id)
+                    try:
+                        activity_id = self.store.start_resident_activity(
+                            resident_id, user_id=user_id, run_id=run_id, macro_id=macro["id"], title=macro["title"],
+                            scheduled_at=scheduled_at, started_at=started_at,
+                        )
+                        step_cursor = self._next_step_index(run_id)
+                        meta = {
+                            "source": "resident", "residentRunId": resident_id, "macroId": macro["id"],
+                            "macroTitle": macro["title"], "userLayer": layer, "moduleId": module_id, "moduleName": module_name,
+                        }
+                        try:
+                            result = self.runner._run_logged_step(
+                                run_id, account, str(session_id), step_cursor, macro["title"], str(macro.get("code") or ""), meta=meta,
+                            )
+                        except Exception as error:
+                            result = {"ok": False, "error": str(error)[:500], "durationMs": 0, "stepLogId": None}
+                    finally:
+                        with control.state_lock:
+                            control.executing.discard(user_id)
+                        semaphore.release()
+                    finished_at = now_iso()
+                    duration = int(result.get("durationMs") or 0)
+                    latest = self.store.get_resident_run(resident_id)
+                    latest_row = next((a for a in (latest or {}).get("accounts", []) if a["user_id"] == user_id), row)
+                    completed_count = int(latest_row.get("activities_completed") or 0)
+                    failed_count = int(latest_row.get("activities_failed") or 0)
+                    detail = {"residentRunId": resident_id, "macroId": macro["id"], "layer": layer, "moduleId": module_id, "moduleName": module_name}
+                    if result.get("ok") is True:
+                        completed_count += 1
+                        if activity_id is not None:
+                            self.store.finish_resident_activity(activity_id, status="completed", finished_at=finished_at, duration_ms=duration, detail=detail)
+                        last_macro_id = macro["id"]
+                        due_ts = (_parse_iso(finished_at) or time.time()) + random.uniform(self.interval_range_ms[0], self.interval_range_ms[1]) / 1000.0
+                        self.store.update_resident_account(
+                            resident_id, user_id, status="active", error=None, activities_completed=completed_count, activities_failed=failed_count,
+                            last_activity_at=finished_at, last_macro_id=macro["id"], last_macro_title=macro["title"], last_result="completed",
+                            next_due_at=_iso_at(due_ts),
+                        )
+                    else:
+                        failed_count += 1
+                        error = str(result.get("error") or "常驻活动执行失败")[:500]
+                        detail["error"] = error
+                        if activity_id is not None:
+                            self.store.finish_resident_activity(activity_id, status="failed", finished_at=finished_at, duration_ms=duration, error=error, detail=detail)
+                        self.store.update_resident_account(
+                            resident_id, user_id, activities_completed=completed_count, activities_failed=failed_count,
+                            last_activity_at=finished_at, last_macro_id=macro["id"], last_macro_title=macro["title"], last_result="failed",
+                            error=error,
+                        )
+                        if MANUAL_CHALLENGE_RE.search(error) or _looks_like_login_error(error):
+                            self._mark_needs_attention(resident_id, user_id, error, close_session=True)
+                            return
+                        last_macro_id = macro["id"]
+                        due_ts = (_parse_iso(finished_at) or time.time()) + random.uniform(self.interval_range_ms[0], self.interval_range_ms[1]) / 1000.0
+                        self.store.update_resident_account(resident_id, user_id, status="active", error=error, next_due_at=_iso_at(due_ts))
+                    if control.stop_event.is_set():
+                        break
+        except Exception as error:
+            LOGGER.exception("resident module account worker crashed for %s", user_id)
+            if not control.stop_event.is_set():
+                self._mark_needs_attention(resident_id, user_id, str(error), close_session=True)
+        finally:
+            with control.workers_lock:
+                if control.workers.get(user_id) is current_thread:
+                    control.workers.pop(user_id, None)
+            with self.runner._state_lock:
+                self.runner._threads.discard(current_thread)
+
+
+    def snapshot(self, resident_id: str) -> dict[str, Any]:
+        raw = self.store.get_resident_run(resident_id)
+        if raw is None:
+            raise LookupError("常驻活跃任务不存在：" + resident_id)
+        run = raw["run"]
+        try:
+            config = json.loads(run.get("config_json") or "{}")
+        except Exception:
+            config = {}
+        module_mode = bool(config.get("moduleMode", False))
+        config_modules = config.get("modules") if isinstance(config.get("modules"), list) else []
+        module_by_user: dict[str, dict[str, Any]] = {}
+        for module in config_modules:
+            if not isinstance(module, dict):
+                continue
+            for uid in module.get("userIds", []) if isinstance(module.get("userIds"), list) else []:
+                module_by_user[str(uid)] = {"moduleId": module.get("moduleId"), "moduleName": module.get("moduleName")}
+        if isinstance(config.get("accountModules"), dict):
+            module_by_user.update(config["accountModules"])
+        control = self._controls.get(resident_id)
+        executing_now: set[str] = set()
+        login_attempts: dict[str, int] = {}
+        if control is not None:
+            with control.state_lock:
+                executing_now = set(control.executing)
+                login_attempts = dict(control.login_attempts)
+        display_cache: dict[str, dict[str, Any]] = {}
+        accounts: list[dict[str, Any]] = []
+        for row in raw["accounts"]:
+            uid = row["user_id"]
+            info = display_cache.setdefault(uid, self._account_display(uid))
+            assignment = module_by_user.get(uid, {})
+            online = self.runner.session_for(uid) is not None
+            item = {
+                "userId": uid,
+                "displayName": info["displayName"],
+                "role": row.get("role") or info["role"],
+                "layer": row.get("layer") or "",
+                "status": row.get("status") or "starting",
+                "error": row.get("error"),
+                "nextDueAt": row.get("next_due_at"),
+                "lastActivityAt": row.get("last_activity_at"),
+                "lastMacroId": row.get("last_macro_id"),
+                "lastMacroTitle": row.get("last_macro_title"),
+                "lastResult": row.get("last_result"),
+                "activitiesCompleted": int(row.get("activities_completed") or 0),
+                "activitiesFailed": int(row.get("activities_failed") or 0),
+                "startedAt": row.get("started_at"),
+                "finishedAt": row.get("finished_at"),
+                "sessionOnline": online,
+            }
+            if module_mode:
+                item["moduleId"] = row.get("module_id") or assignment.get("moduleId")
+                item["moduleName"] = row.get("module_name") or assignment.get("moduleName")
+                item["executing"] = uid in executing_now
+                if uid in login_attempts:
+                    item["loginAttempts"] = int(login_attempts[uid])
+            accounts.append(item)
+        activities: list[dict[str, Any]] = []
+        for act in raw["activities"][:40]:
+            uid = act["user_id"]
+            info = display_cache.setdefault(uid, self._account_display(uid))
+            activity_item = {
+                "id": act["id"], "userId": uid, "displayName": info["displayName"], "macroId": act["macro_id"],
+                "title": act["title"], "status": act["status"], "scheduledAt": act.get("scheduled_at"),
+                "startedAt": act.get("started_at"), "finishedAt": act.get("finished_at"),
+                "durationMs": act.get("duration_ms"), "error": act.get("error"),
+            }
+            if module_mode:
+                assignment = module_by_user.get(uid, {})
+                activity_item["moduleId"] = assignment.get("moduleId")
+                activity_item["moduleName"] = assignment.get("moduleName")
+            activities.append(activity_item)
+        active_count = sum(1 for item in accounts if item["status"] in {"active", "running"})
+        needs_count = sum(1 for item in accounts if item["status"] == "needs_attention")
+        completed = sum(item["activitiesCompleted"] for item in accounts)
+        failed = sum(item["activitiesFailed"] for item in accounts)
+        started_at = run.get("started_at") or run.get("created_at")
+        finished_at = run.get("finished_at")
+        start_ts = _parse_iso(started_at)
+        end_ts = _parse_iso(finished_at) if finished_at else time.time()
+        elapsed_ms = max(0, int(((end_ts or 0) - start_ts) * 1000)) if start_ts and end_ts else 0
+        pool_size = int(config.get("poolSize") or len(accounts))
+        modules_summary: list[dict[str, Any]] = []
+        online_accounts = 0
+        if module_mode:
+            for module in config_modules:
+                if not isinstance(module, dict):
+                    continue
+                uids = [str(uid) for uid in module.get("userIds", [])]
+                online = sum(1 for uid in uids if self.runner.session_for(uid) is not None)
+                executing = sum(1 for uid in uids if uid in executing_now)
+                online_accounts += online
+                modules_summary.append({
+                    "moduleId": module.get("moduleId"), "moduleName": module.get("moduleName"),
+                    "concurrency": int(module.get("concurrency") or 0), "online": online, "executing": executing,
+                    "waiting": max(0, online - executing),
+                })
+        run_view: dict[str, Any] = {
+            "id": run["id"], "title": run.get("title") or "常驻活跃", "status": run.get("status"),
+            "createdAt": run.get("created_at"), "startedAt": run.get("started_at"), "finishedAt": finished_at,
+            "error": run.get("error"), "taskType": "resident", "poolSize": pool_size,
+            "accountSource": config.get("accountSource"), "dailyRunId": config.get("dailyRunId"),
+            "macroCount": int(config.get("macroCount") or len(config.get("macroIds") or [])),
+            "intervalRangeMs": config.get("intervalRangeMs") or list(self.interval_range_ms),
+            "initialOffsetMaxMs": config.get("initialOffsetMaxMs", self.initial_offset_max_ms),
+            "originalMaxBrowsers": config.get("originalMaxBrowsers", pool_size),
+            "raisedMaxBrowsers": bool(config.get("raisedMaxBrowsers")),
+            "currentMaxBrowsers": int(self.runner.max_browsers),
+            "activeCount": active_count, "needsAttentionCount": needs_count,
+            "totalActivities": completed + failed, "completedActivities": completed, "failedActivities": failed,
+            "elapsedMs": elapsed_ms,
+            "lastActivityAt": raw["activities"][0]["started_at"] if raw["activities"] else None,
+        }
+        if module_mode:
+            run_view.update({
+                "moduleMode": True, "modules": config_modules,
+                "onlineAccounts": online_accounts, "concurrencyTotal": int(config.get("concurrencyTotal") or 0),
+            })
+        snapshot: dict[str, Any] = {"run": run_view, "accounts": accounts, "recentActivities": activities}
+        if module_mode:
+            snapshot["modules"] = modules_summary
+            snapshot["config"] = config
+        return snapshot
+
+    def list(self, limit: int = 50) -> list[dict[str, Any]]:
+        rows = self.store.list_resident_runs(limit)
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                config = json.loads(row.get("config_json") or "{}")
+            except Exception:
+                config = {}
+            pool_size = int(config.get("poolSize") or 0)
+            result.append({
+                "taskType": "resident", "id": row["id"], "title": row.get("title") or "常驻活跃", "status": row.get("status"),
+                "createdAt": row.get("created_at"), "startedAt": row.get("started_at"), "finishedAt": row.get("finished_at"),
+                "userCount": pool_size, "poolSize": pool_size, "scenarioId": "resident-active",
+                "totalActivities": int(row.get("total_activities") or 0), "failedActivities": int(row.get("failed_activities") or 0),
+                "needsAttention": int(row.get("needs_attention") or 0), "activeAccounts": int(row.get("active_accounts") or 0),
+                "lastActivityAt": row.get("last_activity_at"),
+                "macroCount": int(config.get("macroCount") or 0), "accountSource": config.get("accountSource"),
+                "moduleMode": bool(config.get("moduleMode", False)), "modules": config.get("modules", []),
+                "concurrencyTotal": int(config.get("concurrencyTotal") or 0),
+            })
+        return result
+
+    def audit(self, resident_id: str) -> dict[str, Any]:
+        raw = self.store.get_resident_run(resident_id)
+        if raw is None:
+            raise LookupError("常驻活跃任务不存在：" + resident_id)
+        snap = self.snapshot(resident_id)
+        run = raw["run"]
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for act in sorted(raw["activities"], key=lambda item: (item.get("started_at") or "", int(item.get("id") or 0))):
+            title = act.get("title") or act.get("macro_id") or "常驻活动"
+            grouped.setdefault(act["user_id"], []).append({
+                "macroId": act.get("macro_id"), "title": title, "status": act.get("status"),
+                "startedAt": act.get("started_at"), "finishedAt": act.get("finished_at"),
+                "durationMs": act.get("duration_ms"), "error": act.get("error"),
+            })
+        accounts: list[dict[str, Any]] = []
+        for row in raw["accounts"]:
+            uid = row["user_id"]
+            info = self._account_display(uid)
+            steps = grouped.get(uid, [])
+            for index, step in enumerate(steps, start=1):
+                step["index"] = index
+            account_item = {
+                "userId": uid, "displayName": info["displayName"], "role": row.get("role") or info["role"],
+                "layer": row.get("layer") or "", "status": row.get("status") or "stopped", "error": row.get("error"),
+                "activitiesCompleted": int(row.get("activities_completed") or 0), "activitiesFailed": int(row.get("activities_failed") or 0),
+                "lastActivityAt": row.get("last_activity_at"), "steps": steps,
+            }
+            module_mode = bool(snap.get("config", {}).get("moduleMode"))
+            if module_mode or row.get("module_id"):
+                account_item["moduleId"] = row.get("module_id")
+                account_item["moduleName"] = row.get("module_name")
+            accounts.append(account_item)
+        task = snap["run"]
+        total = sum(item["activitiesCompleted"] + item["activitiesFailed"] for item in accounts)
+        failed = sum(item["activitiesFailed"] for item in accounts)
+        completed = sum(item["activitiesCompleted"] for item in accounts)
+        module_mode = bool(snap.get("config", {}).get("moduleMode"))
+        result: dict[str, Any] = {
+            "task": {
+                "id": run["id"], "title": run.get("title") or "常驻活跃", "taskType": "resident",
+                "scenarioId": "resident-active", "scenarioTitle": "常驻活跃",
+                "status": run.get("status"), "intensity": "standard",
+                "intensityLabel": "约 30 分钟" if module_mode else "约 10 分钟",
+                "userCount": task["poolSize"], "createdAt": run.get("created_at"), "startedAt": run.get("started_at"),
+                "finishedAt": run.get("finished_at"), "elapsedMs": task["elapsedMs"], "intervalRangeMs": task["intervalRangeMs"],
+                "moduleMode": module_mode,
+            },
+            "metrics": {
+                "selectedUsers": task["poolSize"], "activeUsers": task["activeCount"], "needsAttentionUsers": task["needsAttentionCount"],
+                "totalActivities": total, "completedActivities": completed, "failedActivities": failed,
+                "successRatePct": round(completed / total * 100, 1) if total else 0.0,
+            },
+            "accounts": accounts,
+        }
+        if module_mode:
+            result["modules"] = snap.get("modules", [])
+            result["config"] = snap.get("config", {})
+        return result

@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>隔离写入实验室 · 用户操作模拟台</title>
+<style>
+body{margin:0;font-family:"Microsoft YaHei UI","Segoe UI",sans-serif;background:#f4f7fc;color:#172033}main{max-width:860px;margin:32px auto;padding:0 20px}.card{background:#fff;border:1px solid #dbe5f2;border-radius:16px;padding:24px;margin-bottom:16px}h1{font-size:22px;margin:0 0 8px}p{color:#526176;font-size:13px;line-height:1.7}.row{display:flex;gap:10px;flex-wrap:wrap;margin:14px 0}input{flex:1;min-width:180px;padding:10px 12px;border:1px solid #c8d6ea;border-radius:9px;font:inherit}button{padding:10px 14px;border:0;border-radius:9px;background:#0a73f0;color:#fff;font:inherit;cursor:pointer}button.danger{background:#b3261e}button.neutral{background:#53657d}pre{background:#172033;color:#d9e6ff;padding:14px;border-radius:10px;overflow:auto;max-height:260px;font-size:12px}#lab-status{font-weight:700;color:#0b5d1e;margin:10px 0}
+</style>
+</head>
+<body><main>
+<div class="card"><h1>隔离写入实验室（合成对象）</h1>
+<p>仅用于本地写入类操作演练：对象保存在当前浏览器上下文的 localStorage，不连接 目标系统 或任何真实下游系统。每个账号的浏览器上下文互相隔离。</p>
+<div class="row"><input id="lab-name" placeholder="合成对象名称（例如 ACT-0041-demo）" aria-label="合成对象名称"><input id="lab-value" placeholder="合成对象值" aria-label="合成对象值"></div>
+<div class="row"><button type="button" id="lab-create" data-op="create">创建合成对象</button><button type="button" id="lab-update" data-op="update">更新合成对象</button><button type="button" id="lab-revise" data-op="revise">修订升版</button><button type="button" id="lab-checkout" data-op="checkout">检出</button><button type="button" id="lab-checkin" data-op="checkin">检入</button><button type="button" id="lab-cancel" data-op="cancel">取消检出</button><button type="button" id="lab-delete" class="danger" data-op="delete">删除合成对象</button></div>
+<div id="lab-status" role="status">就绪</div>
+</div><div class="card"><strong>当前合成对象（回读）</strong><pre id="lab-objects">{}</pre></div>
+</main>
+<script>
+(function(){
+  "use strict";
+  var KEY = "ta-write-lab-v1";
+  var objects = {};
+  try { objects = JSON.parse(localStorage.getItem(KEY) || "{}") || {}; } catch (e) { objects = {}; }
+  var statusEl = document.getElementById("lab-status");
+  var listEl = document.getElementById("lab-objects");
+  function save(){ localStorage.setItem(KEY, JSON.stringify(objects)); render(); }
+  function render(){ listEl.textContent = JSON.stringify(objects, null, 2); }
+  function name(){ return String(document.getElementById("lab-name").value || "").trim(); }
+  function value(){ return String(document.getElementById("lab-value").value || "").trim(); }
+  function ensure(n){ if (!objects[n]) objects[n] = { name: n, value: value() || "初始值", version: 1, state: "已检入", updatedAt: new Date().toISOString() }; return objects[n]; }
+  function setStatus(text){ statusEl.textContent = text; }
+  var handlers = {
+    create: function(n){ if (objects[n]) { setStatus("已存在：" + n); return; } objects[n] = { name: n, value: value() || "创建值", version: 1, state: "已检入", updatedAt: new Date().toISOString() }; save(); setStatus("已创建：" + n); },
+    update: function(n){ var item = ensure(n); if (value()) item.value = value(); item.updatedAt = new Date().toISOString(); save(); setStatus("已更新：" + n); },
+    revise: function(n){ var item = ensure(n); item.version = Number(item.version || 1) + 1; if (value()) item.value = value(); item.updatedAt = new Date().toISOString(); save(); setStatus("已修订升版：" + n + " v" + item.version); },
+    checkout: function(n){ var item = ensure(n); item.state = "已检出"; item.updatedAt = new Date().toISOString(); save(); setStatus("已检出：" + n); },
+    checkin: function(n){ var item = ensure(n); item.state = "已检入"; item.updatedAt = new Date().toISOString(); save(); setStatus("已检入：" + n); },
+    cancel: function(n){ var item = ensure(n); item.state = "已检入"; item.updatedAt = new Date().toISOString(); save(); setStatus("已取消检出：" + n); },
+    delete: function(n){ if (!n) { setStatus("缺少对象名称"); return; } if (objects[n]) { delete objects[n]; save(); setStatus("已删除：" + n); } else { setStatus("对象不存在：" + n); } }
+  };
+  document.addEventListener("click", function(event){
+    var target = event.target && event.target.closest ? event.target.closest("button[data-op]") : null;
+    if (!target) return;
+    var op = target.getAttribute("data-op"); var n = name();
+    if (!n) { setStatus("缺少对象名称"); return; }
+    if (!Number.isFinite(Date.now())) return;
+    try { handlers[op](n); } catch (e) { setStatus("操作失败：" + (e && e.message ? e.message : e)); }
+  });
+  render();
+})();
+</script>
+</body>
+</html>

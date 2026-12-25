@@ -1,0 +1,16 @@
+{
+  "AGENTS.md": 1800,
+  "README.md": 6700,
+  "docs/AGENTS.md": 1500,
+  "docs/architecture.md": 6600,
+  "docs/development.md": 4100,
+  "docs/testing.md": 4000,
+  "docs/decisions.md": 2450,
+  "packages/AGENTS.md": 1100,
+  "packages/README.md": 530,
+  "packages/execution/worker/README.md": 3050,
+  "apps/assistant/README.md": 4300,
+  ".agents/notes/README.md": 1030,
+  ".agents/skills/pre-push-checks/SKILL.md": 1500,
+  ".github/pull_request_template.md": 590
+}

@@ -1,0 +1,167 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Windows clean release
+    runs-on: windows-2025
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout tagged commit
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.1.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { throw 'pnpm install failed' }
+          npm ci --prefix desktop --no-audit --no-fund --ignore-scripts
+          if ($LASTEXITCODE -ne 0) { throw 'desktop npm ci failed' }
+          python -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { throw 'pip upgrade failed' }
+          python -m pip install -r requirements-build.txt
+          if ($LASTEXITCODE -ne 0) { throw 'pip build dependencies failed' }
+
+      - name: Install NSIS
+        shell: pwsh
+        run: |
+          choco install nsis -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "choco install nsis failed: $LASTEXITCODE" }
+          $mak = (Get-Command makensis.exe -ErrorAction Stop).Source
+          & $mak /VERSION
+          if ($LASTEXITCODE -ne 0) { throw 'makensis is not runnable' }
+          Write-Host "makensis ready: $mak"
+
+      - name: Validate release tag and version manifests
+        id: version
+        shell: pwsh
+        run: |
+          node scripts/release-version.mjs --tag $env:GITHUB_REF_NAME --github-output
+          if ($LASTEXITCODE -ne 0) { throw 'release version validation failed' }
+          Write-Host "Release version: ${{ steps.version.outputs.version }}"
+
+      - name: Cache pinned headless shell
+        uses: actions/cache@v4
+        with:
+          path: build/browser/chromium_headless_shell-1223
+          key: windows-x64-headless-shell-148.0.7778.96-rev1223-v1
+
+      - name: Fetch and verify pinned chrome-headless-shell
+        shell: pwsh
+        run: |
+          powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/fetch-headless-shell.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'pinned headless shell preparation failed' }
+
+      - name: Run project checks
+        run: pnpm check
+
+      - name: Build clean Windows release
+        shell: pwsh
+        run: |
+          $version = '${{ steps.version.outputs.version }}'
+          powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/build-electron.ps1 -RebuildBackend -CleanRelease -Version $version
+          if ($LASTEXITCODE -ne 0) { throw "clean Electron build failed: $LASTEXITCODE" }
+
+      - name: Verify clean output and generate checksums/release notes
+        shell: pwsh
+        run: |
+          $version = '${{ steps.version.outputs.version }}'
+          node scripts/verify-release-clean.mjs --version $version
+          if ($LASTEXITCODE -ne 0) { throw 'release clean verification failed' }
+          node scripts/release-artifacts.mjs --version $version --out build/release
+          if ($LASTEXITCODE -ne 0) { throw 'release artifact metadata generation failed' }
+
+      - name: Upload workflow artifacts for audit
+        uses: actions/upload-artifact@v4
+        with:
+          name: TestAssistant-release-${{ steps.version.outputs.version }}
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            desktop/release/TestAssistant-Setup-${{ steps.version.outputs.version }}.exe
+            desktop/release/TestAssistant.zip
+            build/release/SHA256SUMS.txt
+            build/release/release-notes.md
+
+      - name: Publish verified draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:RELEASE_TAG
+          $version = $env:RELEASE_VERSION
+          $installer = "desktop/release/TestAssistant-Setup-$version.exe"
+          $portable = 'desktop/release/TestAssistant.zip'
+          $sums = 'build/release/SHA256SUMS.txt'
+          $notes = 'build/release/release-notes.md'
+          foreach ($path in @($installer, $portable, $sums, $notes)) {
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing release file: $path" }
+          }
+          $existingJson = & gh release view $tag --json isDraft,isPrerelease 2>$null
+          $viewCode = $LASTEXITCODE
+          if ($viewCode -eq 0) {
+            $existing = ($existingJson -join "`n") | ConvertFrom-Json
+            if (-not $existing.isDraft) { throw "Release $tag is already published; refusing to overwrite published assets." }
+            Write-Host "Removing incomplete draft release $tag before retry"
+            & gh release delete $tag --yes
+            if ($LASTEXITCODE -ne 0) { throw "Could not remove stale draft release $tag" }
+          }
+          & gh release create $tag --draft --verify-tag --title "用户操作模拟台 v$version" --notes-file $notes $installer $portable $sums
+          if ($LASTEXITCODE -ne 0) { throw "Draft release creation failed: $LASTEXITCODE" }
+          $draftJson = & gh release view $tag --json isDraft,isPrerelease,assets,url
+          if ($LASTEXITCODE -ne 0) { throw 'Could not inspect draft release' }
+          $draft = ($draftJson -join "`n") | ConvertFrom-Json
+          if (-not $draft.isDraft) { throw "Release $tag is unexpectedly not a draft" }
+          $expected = @(
+            @{ Path = $installer; Name = "TestAssistant-Setup-$version.exe" },
+            @{ Path = $portable; Name = 'TestAssistant.zip' },
+            @{ Path = $sums; Name = 'SHA256SUMS.txt' }
+          )
+          if (@($draft.assets).Count -ne $expected.Count) { throw "Draft asset count mismatch: expected $($expected.Count), got $(@($draft.assets).Count)" }
+          foreach ($item in $expected) {
+            $remote = @($draft.assets | Where-Object { $_.name -eq $item.Name })
+            $localSize = [int64](Get-Item -LiteralPath $item.Path).Length
+            if ($remote.Count -ne 1) { throw "Draft asset missing or duplicated: $($item.Name)" }
+            if ([int64]$remote[0].size -ne $localSize) { throw "Draft asset size mismatch for $($item.Name): local $localSize, remote $($remote[0].size)" }
+            Write-Host "Verified draft asset: $($item.Name) ($localSize bytes)"
+          }
+          & gh release edit $tag --draft=false --latest
+          if ($LASTEXITCODE -ne 0) { throw "Release publish failed: $LASTEXITCODE" }
+          $finalJson = & gh release view $tag --json isDraft,isPrerelease,url
+          if ($LASTEXITCODE -ne 0) { throw 'Published release could not be verified' }
+          $final = ($finalJson -join "`n") | ConvertFrom-Json
+          if ($final.isDraft -or $final.isPrerelease) { throw "Release $tag is not a published stable release" }
+          Write-Host "Published stable release $tag`: $($final.url)"
