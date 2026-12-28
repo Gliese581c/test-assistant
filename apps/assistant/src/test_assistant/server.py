@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import __version__
 from .accounts import Account, load_accounts_file, match_accounts_identifiers, parse_accounts, parse_accounts_bytes, parse_identifier_rows_bytes, parse_identifier_rows_text, save_accounts_file
+from .action_assets import ActionAssetError, ActionAssetsService, MAX_UPLOAD_BYTES
 from .config import Settings
 from .llm import LlmConfigError, LlmError, public_llm_config, test_llm_config, update_llm_config
 from .planner import load_planner_config
@@ -79,6 +80,8 @@ class Application:
         except Exception as error:
             self.standard_sync_error = str(error)[:500]
             LOGGER.warning("standard action library unavailable: %s", self.standard_sync_error)
+        bundled_node = getattr(settings, "bundle_root", settings.repo_root) / "runtime" / ("node.exe" if os.name == "nt" else "node")
+        self.assets = ActionAssetsService(self.store, settings, node_executable=str(bundled_node) if bundled_node.is_file() else None)
         self.runtime_file = settings.data_dir / "runtime.local.json"
         max_browsers = settings.max_browsers
         if not getattr(settings, "max_browsers_explicit", True):
@@ -91,7 +94,6 @@ class Application:
             "startup version=%s target=%s data_dir=%s accounts=%d max_browsers=%d headless=%s login=%s",
             __version__, settings.target_url, settings.data_dir, len(accounts), max_browsers, settings.headless, settings.login is not None,
         )
-        bundled_node = getattr(settings, "bundle_root", settings.repo_root) / "runtime" / ("node.exe" if os.name == "nt" else "node")
         self.worker = WorkerClient(
             settings.worker_entry,
             cwd=settings.repo_root,
@@ -109,7 +111,7 @@ class Application:
             raise
         self.runner = OperationRunner(settings, self.store, self.worker, accounts)
         self.runner.set_max_browsers(max_browsers)
-        self.simulations = SimulationService(settings, self.store, self.runner)
+        self.simulations = SimulationService(settings, self.store, self.runner, assets=self.assets)
         self.residents = ResidentService(self.simulations, self.store, self.runner, set_max_browsers=self.update_max_browsers)
         self.base_url = ""
         self.web_dir = Path(__file__).resolve().parent / "web"
@@ -294,6 +296,11 @@ SIM_PRESET_RE = re.compile(r"^/api/sim/presets/([A-Za-z0-9_-]+)$")
 ATOMIC_ACTION_RE = re.compile(r"^/api/atomic-actions/([A-Za-z0-9_-]+)$")
 SESSION_RE = re.compile(r"^/api/sessions/([^/]+)$")
 ACCOUNT_RE = re.compile(r"^/api/accounts/([^/]+)$")
+ACTION_ASSET_MACRO_RE = re.compile(r"^/api/action-assets/macros/([^/]+)$")
+ACTION_ASSET_MODULE_RE = re.compile(r"^/api/action-assets/modules/([^/]+)$")
+ACTION_ASSET_IMPORT_PREVIEW_RE = re.compile(r"^/api/action-assets/import/([^/]+)/preview$")
+ACTION_ASSET_IMPORT_APPLY_RE = re.compile(r"^/api/action-assets/import/([^/]+)/apply$")
+ACTION_ASSET_VERSION_RESTORE_RE = re.compile(r"^/api/action-assets/versions/([^/]+)/restore$")
 
 
 class RequestHandler(BaseHTTPRequestHandler):
@@ -307,12 +314,14 @@ class RequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         LOGGER.debug("http: " + format, *args)
 
-    def _send_bytes(self, status: int, body: bytes, content_type: str) -> None:
+    def _send_bytes(self, status: int, body: bytes, content_type: str, extra_headers: dict[str, str] | None = None) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        for key, value in (extra_headers or {}).items():
+            self.send_header(key, value)
         self.end_headers()
         if self.command != "HEAD" and body:
             self.wfile.write(body)
@@ -349,6 +358,32 @@ class RequestHandler(BaseHTTPRequestHandler):
         if not isinstance(parsed, dict):
             raise ApiError(400, "INVALID_BODY", "请求体必须是 JSON 对象")
         return parsed
+
+    def _read_raw_bytes(self, max_bytes: int, *, allow_empty: bool = False) -> bytes:
+        raw_length = self.headers.get("Content-Length")
+        if raw_length is None or raw_length.strip() == "":
+            if allow_empty:
+                length = 0
+            else:
+                raise ApiError(400, "INVALID_UPLOAD", "缺少 Content-Length 或上传内容")
+        else:
+            try:
+                length = int(raw_length)
+            except ValueError as error:
+                raise ApiError(400, "INVALID_CONTENT_LENGTH", "Content-Length 无效") from error
+        if length < 0:
+            raise ApiError(400, "INVALID_CONTENT_LENGTH", "Content-Length 无效")
+        if length == 0:
+            if allow_empty:
+                return b""
+            raise ApiError(400, "INVALID_UPLOAD", "上传内容为空")
+        if length > max_bytes:
+            self.close_connection = True
+            raise ApiError(413, "BODY_TOO_LARGE", f"上传数据包超过 {max_bytes // (1024 * 1024)} MiB 上限")
+        data = self.rfile.read(length)
+        if len(data) != length:
+            raise ApiError(400, "INVALID_UPLOAD", "上传内容不完整")
+        return data
 
     def _dispatch_write(self, method: str) -> None:
         try:
@@ -429,6 +464,46 @@ class RequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/sim/catalog":
             self._send_json(200, self.app.simulations.catalog())
+            return
+        if path == "/api/action-assets":
+            self._send_json(200, self.app.assets.overview())
+            return
+        if path == "/api/action-assets/versions":
+            self._send_json(200, self.app.assets.versions())
+            return
+        if path == "/api/action-assets/dictionary":
+            flat_query = {key: values[0] for key, values in query.items() if values}
+            try:
+                payload = self.app.assets.dictionary(flat_query)
+            except ActionAssetError as error:
+                raise ApiError(error.status, error.code, error.message) from error
+            self._send_json(200, payload)
+            return
+        if path == "/api/action-assets/format":
+            self._send_json(200, self.app.assets.format_info())
+            return
+        if path == "/api/action-assets/sample":
+            try:
+                sample_body, sample_name = self.app.assets.sample_pack()
+            except ActionAssetError as error:
+                raise ApiError(error.status, error.code, error.message) from error
+            self._send_bytes(200, sample_body, "application/zip", {"Content-Disposition": f'attachment; filename="{sample_name}"'})
+            return
+        asset_macro = ACTION_ASSET_MACRO_RE.match(path)
+        if asset_macro:
+            try:
+                payload = self.app.assets.macro_detail(unquote(asset_macro.group(1)))
+            except ActionAssetError as error:
+                raise ApiError(error.status, error.code, error.message) from error
+            self._send_json(200, payload)
+            return
+        asset_preview = ACTION_ASSET_IMPORT_PREVIEW_RE.match(path)
+        if asset_preview:
+            try:
+                payload = self.app.assets.preview(unquote(asset_preview.group(1)), query.get("mode", ["replace_all"])[0])
+            except ActionAssetError as error:
+                raise ApiError(error.status, error.code, error.message) from error
+            self._send_json(200, payload)
             return
         if path == "/api/sim/settings":
             self._send_json(200, {"policy": self.app.simulations.get_policy()})
@@ -542,6 +617,41 @@ class RequestHandler(BaseHTTPRequestHandler):
 
     def _handle_post(self) -> None:
         path = urlsplit(self.path).path
+        if path == "/api/action-assets/import/validate":
+            data = self._read_raw_bytes(MAX_UPLOAD_BYTES, allow_empty=True)
+            raw_name = self.headers.get("X-Filename") or "action-pack.zip"
+            try:
+                filename = unquote(raw_name)
+            except Exception:
+                filename = "action-pack.zip"
+            self._send_json(200, self.app.assets.validate_upload(data, filename))
+            return
+        asset_apply = ACTION_ASSET_IMPORT_APPLY_RE.match(path)
+        if asset_apply:
+            body = self._read_json()
+            try:
+                payload = self.app.assets.apply(unquote(asset_apply.group(1)), body)
+            except ActionAssetError as error:
+                raise ApiError(error.status, error.code, error.message) from error
+            self._send_json(200, payload)
+            return
+        if path == "/api/action-assets/modules":
+            body = self._read_json()
+            try:
+                payload = self.app.assets.create_module(body)
+            except ActionAssetError as error:
+                raise ApiError(error.status, error.code, error.message) from error
+            self._send_json(201, payload)
+            return
+        asset_restore = ACTION_ASSET_VERSION_RESTORE_RE.match(path)
+        if asset_restore:
+            body = self._read_json()
+            try:
+                payload = self.app.assets.restore(unquote(asset_restore.group(1)), body)
+            except ActionAssetError as error:
+                raise ApiError(error.status, error.code, error.message) from error
+            self._send_json(200, payload)
+            return
         if path == "/api/diagnostics/open-logs":
             self._read_json()
             self._send_json(200, self.app.open_logs_folder())
@@ -804,6 +914,23 @@ class RequestHandler(BaseHTTPRequestHandler):
 
     def _handle_put(self) -> None:
         path = urlsplit(self.path).path
+        if path == "/api/action-assets/modules/order":
+            body = self._read_json()
+            try:
+                payload = self.app.assets.reorder_modules(body)
+            except ActionAssetError as error:
+                raise ApiError(error.status, error.code, error.message) from error
+            self._send_json(200, payload)
+            return
+        asset_module = ACTION_ASSET_MODULE_RE.match(path)
+        if asset_module:
+            body = self._read_json()
+            try:
+                payload = self.app.assets.update_module(unquote(asset_module.group(1)), body)
+            except ActionAssetError as error:
+                raise ApiError(error.status, error.code, error.message) from error
+            self._send_json(200, payload)
+            return
         if path == "/api/sim/settings":
             body = self._read_json()
             try:
@@ -847,6 +974,14 @@ class RequestHandler(BaseHTTPRequestHandler):
 
     def _handle_delete(self) -> None:
         path = urlsplit(self.path).path
+        asset_module = ACTION_ASSET_MODULE_RE.match(path)
+        if asset_module:
+            try:
+                payload = self.app.assets.delete_module(unquote(asset_module.group(1)))
+            except ActionAssetError as error:
+                raise ApiError(error.status, error.code, error.message) from error
+            self._send_json(200, payload)
+            return
         preset_match = SIM_PRESET_RE.match(path)
         if preset_match:
             deleted = self.app.simulations.delete_preset(preset_match.group(1))

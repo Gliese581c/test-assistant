@@ -28,6 +28,7 @@ if (-not $CleanRelease) {
 $stagedResources = Join-Path $staging "resources"
 if ($CleanRelease -and (@(Get-ChildItem -LiteralPath $stagedResources -Force -Recurse -File).Count -ne 0)) { throw "CleanRelease staging resources must stay empty: $stagedResources" }
 $webDir = Join-Path $root "apps\assistant\src\test_assistant\web"
+$assetResourcesDir = Join-Path $root "apps\assistant\src\test_assistant\resources"
 $entryScript = Join-Path $root "apps\assistant\exe_entry.py"
 $distDir = if ($Mode -eq "onedir") { Join-Path $root "build\backend-dist" } else { Join-Path $root "dist" }
 $workDir = Join-Path $root ("build\pyinstaller-" + $Mode)
@@ -44,6 +45,7 @@ $pyArgs = @(
   "--exclude-module", "matplotlib",
   "--exclude-module", "numpy",
   "--add-data", ($webDir + ";test_assistant\web"),
+  "--add-data", ($assetResourcesDir + ";test_assistant\resources"),
   "--add-data", ((Join-Path $staging "packages") + ";packages"),
   "--add-data", ((Join-Path $staging "runtime") + ";runtime"),
   "--add-data", ((Join-Path $staging "resources") + ";resources"),

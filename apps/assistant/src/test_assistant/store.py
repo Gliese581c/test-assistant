@@ -246,6 +246,25 @@ CREATE TABLE IF NOT EXISTS resident_activities (
 );
 CREATE INDEX IF NOT EXISTS idx_resident_activities_run ON resident_activities(resident_run_id, started_at DESC);
 DROP TABLE IF EXISTS action_scripts;
+CREATE TABLE IF NOT EXISTS action_asset_versions (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    pack_id TEXT,
+    pack_name TEXT,
+    pack_version TEXT,
+    mode TEXT,
+    description TEXT,
+    undo_target_version_id TEXT,
+    snapshot_json TEXT NOT NULL,
+    counts_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_action_asset_versions_created ON action_asset_versions(created_at DESC);
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
 
 
@@ -665,6 +684,17 @@ class Store:
             row = conn.execute("SELECT 1 FROM sim_runs WHERE status IN ('queued', 'running', 'paused', 'stopping') LIMIT 1").fetchone()
         return row is not None
 
+    def active_runtime_tasks(self) -> list[dict[str, Any]]:
+        """Active simulation/write-lab and resident tasks in the same status set that blocks import/restore."""
+        with self._connect() as conn:
+            sims = conn.execute("SELECT id, title, scenario_id FROM sim_runs WHERE status IN ('queued', 'running', 'paused', 'stopping') ORDER BY created_at ASC, id ASC").fetchall()
+            residents = conn.execute("SELECT id, title FROM resident_runs WHERE status IN ('running', 'paused', 'stopping') ORDER BY created_at ASC, id ASC").fetchall()
+        tasks: list[dict[str, Any]] = [
+            {"id": str(row["id"]), "kind": "simulation", "title": str(row["title"] or row["scenario_id"] or row["id"])} for row in sims
+        ]
+        tasks.extend({"id": str(row["id"]), "kind": "resident", "title": str(row["title"] or row["id"])} for row in residents)
+        return tasks
+
     def latest_finished_simulation(self, scenario_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
             row = conn.execute(
@@ -779,6 +809,28 @@ class Store:
                 return None
             count = conn.execute("SELECT COUNT(*) FROM standard_actions WHERE set_id = ?", (row["id"],)).fetchone()[0]
         return self._standard_set_row(row, int(count))
+
+    def active_standard_library(self) -> dict[str, Any] | None:
+        """Return the active canonical action library (raw actions) for builtin asset snapshots."""
+        with self._connect() as conn:
+            active = conn.execute("SELECT * FROM standard_action_sets WHERE active = 1 ORDER BY id DESC LIMIT 1").fetchone()
+            if active is None:
+                return None
+            rows = conn.execute("SELECT raw_json FROM standard_actions WHERE set_id = ? ORDER BY rowid", (active["id"],)).fetchall()
+        meta = self._standard_set_row(active, len(rows))
+        actions: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                parsed = json.loads(row["raw_json"]) if row["raw_json"] else {}
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if isinstance(parsed, dict):
+                actions.append(parsed)
+        return {
+            "schema_version": meta["schemaVersion"], "name": meta["name"], "description": meta["description"],
+            "source": meta["source"], "totals": meta["totals"], "taxonomy": meta["taxonomy"],
+            "license_types": [], "actions": actions, "source_sha256": meta["sourceSha256"],
+        }
 
     def import_standard_library(self, library: dict[str, Any], source_file: str | None = None) -> dict[str, Any]:
         """Stage the new set and verify its row count before switching active and deleting superseded sets."""

@@ -4,7 +4,7 @@
 
 ## 启动
 
-在仓库根运行 `pnpm start` 或 `python apps/assistant/run.py`，默认 `http://127.0.0.1:8765`，只允许回环地址。参数：`--port`、`--data-dir`、`--accounts`、`--dwell`、`--max-browsers`、`--allowed-domains`、`--headed`、`--verbose`。根路径 `/` 为轨迹模拟工作台，`/actions` 为只读业务宏动作库，`/audit` 为业务视角运行审计；页面共用 `web/index.html/styles.css/app.js/workbench-v4.js`（三卡工作台与配置抽屉在 `workbench-v4.js`），账号管理在侧栏抽屉，旧 `/console*` 308 → `/` 且旧 `web/console.*` 已删除。标准动作源 `TEST_ASSISTANT_STANDARD_ACTIONS_FILE` 默认 `repo_root.parent/local-data/action-library.json`。源缺失/损坏只记录错误，不阻止启动；画像不读文件，开始只读模拟时随机分配。
+在仓库根运行 `pnpm start` 或 `python apps/assistant/run.py`，默认 `http://127.0.0.1:8765`，只允许回环地址。参数：`--port`、`--data-dir`、`--accounts`、`--dwell`、`--max-browsers`、`--allowed-domains`、`--headed`、`--verbose`。根路径 `/` 为轨迹模拟工作台，`/actions` 为动作资产中心，`/audit` 为业务视角运行审计；页面共用 `web/index.html/styles.css/app.js/workbench-v4.js/actions-center.js`（三卡工作台与配置抽屉在 `workbench-v4.js`，动作资产中心在 `actions-center.js`），账号管理在侧栏抽屉，旧 `/console*` 308 → `/` 且旧 `web/console.*` 已删除。标准动作源 `TEST_ASSISTANT_STANDARD_ACTIONS_FILE` 默认 `repo_root.parent/local-data/action-library.json`。源缺失/损坏只记录错误，不阻止启动；画像不读文件，开始只读模拟时随机分配。
 
 ## 模块
 
@@ -18,8 +18,9 @@
 | `standard_actions.py` | 标准动作 JSON 校验（schema/taxonomy/唯一键/调用=成功+失败/成功率占比/时间/汇总）与 SHA-256 |
 | `simulation.py` | 一次性轨迹模拟：启动时随机画像、G0/P0/P1+P2 只读宏与 166 写入宏目录、模块校验/随机计划/策略暂停、快照报告与一次性审计 |
 | `simulation_modules.py` | 功能模块（模块 A/B/C/D）与161只读宏映射（6个待复核按建议归类）、校准集与计数 helper |
+| `action_assets.py` / `action_asset_runtime.py` / `script_guard.py` | 动作资产版本化导入/校验/差异/回滚、模块维护、活动运行时与脚本安全 |
 | `resident.py` | 常驻活跃：按功能模块唯一归属、持久在线、0–60s首轮错峰、29–31min独立随机、模块活动并发N、冷登录闸门/重试、异常隔离与短重入恢复、在线槽自动匹配/恢复、快照/审计 |
-| `store.py` | SQLite WAL：`runs`/`step_logs`/`browser_actions`、`atomic_actions`、版本化 `standard_action_sets`/`standard_actions`、`sim_runs`/`sim_run_users`/`sim_run_steps`/`sim_settings`/`sim_presets`、`resident_runs`/`resident_accounts`/`resident_activities`；不物理删除旧标准或运行动作 |
+| `store.py` | SQLite WAL：`runs`/`step_logs`/`browser_actions`、`atomic_actions`、版本化 `standard_action_sets`/`standard_actions`、`action_asset_versions`/活动指针、`sim_*`、常驻表；不物理删除旧标准、旧资产版本或运行动作 |
 | `worker_client.py` / `server.py` | stdio JSON-RPC 与通知；本机 API（账号/会话/运行/动作库/轨迹模拟/常驻活跃/报告导出/并发/模型）与静态页 |
 
 ## 数据流
@@ -34,7 +35,7 @@
 
 ## API
 
-完整列表见根 [README](../../README.md)。轨迹模拟：`GET /api/sim/catalog`、`GET/POST /api/sim/runs`、`GET /api/sim/runs/{id}`、`GET /api/sim/runs/{id}/audit`、`POST .../{id}/pause|resume|stop|skip`、`GET .../{id}/report/export?format=json|csv`、`GET/PUT /api/sim/settings`、`GET/POST/DELETE /api/sim/presets`。常驻：`GET /api/resident/runs`、`GET /api/resident/active`、`GET /api/resident/runs/{id}`、`POST /api/resident/runs`、`POST .../{id}/pause|resume|stop`、`POST .../{id}/accounts/{userId}/resume`、`GET .../{id}/audit`。标准：`GET /api/standard-actions`、`POST /api/standard-actions/sync`。旧控制台前端退场至 `/`；目标探索与标准/可执行动作后端 API 保持兼容，旧脚本 API 404。
+完整列表见根 [README](../../README.md)。动作资产：`/api/action-assets*`（导入/回滚、模块、字典、样例下载）；详见 [动作资产中心](../../docs/action-assets.md)。轨迹模拟：`GET /api/sim/catalog`、`GET/POST /api/sim/runs`、`GET /api/sim/runs/{id}`、`GET /api/sim/runs/{id}/audit`、`POST .../{id}/pause|resume|stop|skip`、`GET .../{id}/report/export?format=json|csv`、`GET/PUT /api/sim/settings`、`GET/POST/DELETE /api/sim/presets`。常驻：`GET /api/resident/runs`、`GET /api/resident/active`、`GET /api/resident/runs/{id}`、`POST /api/resident/runs`、`POST .../{id}/pause|resume|stop`、`POST .../{id}/accounts/{userId}/resume`、`GET .../{id}/audit`。标准：`GET /api/standard-actions`、`POST /api/standard-actions/sync`。旧控制台前端退场至 `/`；目标探索与标准/可执行动作后端 API 保持兼容，旧脚本 API 404。
 
 ## 边界与验证
 

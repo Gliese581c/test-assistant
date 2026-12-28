@@ -12,10 +12,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from .runner import is_transient_login_error
-from .simulation import BUSINESS_MACROS, MANUAL_CHALLENGE_RE, SimulationService, random_profile_layers
+from .simulation import MANUAL_CHALLENGE_RE, SimulationService, random_profile_layers
 from .simulation_modules import (
-    CALIBRATED_MACRO_IDS, LICENSE_MODULES, LOGIN_GATE_LIMIT, LOGIN_MAX_ATTEMPTS,
-    LOGIN_RETRY_BACKOFF_RANGE_MS, MODULE_LIMITS, RESIDENT_LOGIN_JITTER_MAX_MS, macro_module,
+    LOGIN_GATE_LIMIT, LOGIN_MAX_ATTEMPTS, LOGIN_RETRY_BACKOFF_RANGE_MS, MODULE_LIMITS,
+    RESIDENT_LOGIN_JITTER_MAX_MS,
 )
 from .store import Store, now_iso
 
@@ -150,10 +150,12 @@ class ResidentService:
 
     # -- validation / start ---------------------------------------------------
     def _validated_macros(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
-        by_id = {macro["id"]: macro for macro in BUSINESS_MACROS}
+        runtime = self.simulations.runtime
+        business_macros = runtime.business_macros
+        by_id = {macro["id"]: macro for macro in business_macros}
         raw = payload.get("macroIds")
         if raw is None:
-            return list(BUSINESS_MACROS)
+            return list(business_macros)
         if not isinstance(raw, list) or not raw or any(not isinstance(item, str) or not item.strip() for item in raw):
             raise ResidentError("macroIds 必须是非空字符串数组")
         ids = [item.strip() for item in raw]
@@ -165,7 +167,7 @@ class ResidentService:
         if len(set(ids)) < 2:
             raise ResidentError("常驻至少选择 2 个已校准只读宏，确保同一账号连续两次不重复同一宏")
         selected = set(ids)
-        return [macro for macro in BUSINESS_MACROS if macro["id"] in selected]
+        return [macro for macro in business_macros if macro["id"] in selected]
 
     def _select_accounts(self, payload: dict[str, Any], state: dict[str, Any], rng: random.Random) -> tuple[list[dict[str, Any]], str, str | None]:
         source = payload.get("accountSource") or "random"
@@ -243,11 +245,13 @@ class ResidentService:
             raise ResidentError("常驻账号池必须是 1–64 个账号")
         return selected, source, daily_run_id
 
-    def _resolve_modules_config(self, payload: dict[str, Any], state: dict[str, Any]) -> tuple[list[dict[str, Any]], str, str | None]:
+    def _resolve_modules_config(self, payload: dict[str, Any], state: dict[str, Any], runtime: Any | None = None) -> tuple[list[dict[str, Any]], str, str | None]:
+        runtime = runtime or self.simulations.runtime
+        max_modules = max(1, len(runtime.modules))
         raw_modules = payload.get("modules")
-        if not isinstance(raw_modules, list) or not (1 <= len(raw_modules) <= 4):
-            raise ResidentError("常驻 modules 必须是 1–4 个功能模块配置项组成的非空数组")
-        modules_by_id = {item["id"]: item for item in LICENSE_MODULES}
+        if not isinstance(raw_modules, list) or not (1 <= len(raw_modules) <= max_modules):
+            raise ResidentError(f"常驻 modules 必须是 1–{max_modules} 个功能模块配置项组成的非空数组")
+        modules_by_id = runtime.module_by_id
         accounts_by_id = {account.user_id: account for account in self.runner.accounts_private()}
         raw_source = payload.get("accountSource")
         if raw_source in (None, "", "custom", "specified"):
@@ -331,10 +335,10 @@ class ResidentService:
             macro_ids = [value.strip() for value in raw_macro_ids]
             if len(set(macro_ids)) != len(macro_ids):
                 raise ResidentError(f"常驻模块「{name}」的 macroIds 不能包含重复宏")
-            bad = [macro_id for macro_id in macro_ids if macro_id not in CALIBRATED_MACRO_IDS]
+            bad = [macro_id for macro_id in macro_ids if macro_id not in runtime.calibrated_macro_ids]
             if bad:
                 raise ResidentError("常驻只允许已校准的 G0/P0/P1 只读宏（P2 仅日常可用）；模块「" + name + "」包含未备案宏：" + ", ".join(bad[:3]))
-            info_by_id = {macro["id"]: macro_module(macro["id"]) for macro in BUSINESS_MACROS}
+            info_by_id = runtime.macro_module
             wrong_module = [macro_id for macro_id in macro_ids if (info_by_id.get(macro_id) or {}).get("moduleId") != mid]
             if wrong_module:
                 raise ResidentError(f"常驻模块「{name}」的 macroIds 包含不属于该模块的已校准宏：" + ", ".join(wrong_module[:3]))
@@ -380,7 +384,8 @@ class ResidentService:
         return normalized, source, daily_run_id
 
     def _start_modules(self, payload: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
-        modules_cfg, source, daily_run_id = self._resolve_modules_config(payload, state)
+        runtime = self.simulations.runtime
+        modules_cfg, source, daily_run_id = self._resolve_modules_config(payload, state, runtime)
         raw_seed = payload.get("seed")
         if raw_seed is None or raw_seed == "":
             seed = secrets.randbelow(2_147_483_647)
@@ -390,7 +395,7 @@ class ResidentService:
             seed = raw_seed
         rng = random.Random(seed)
         layer_by_uid = random_profile_layers([uid for module in modules_cfg for uid in module["userIds"]], rng)
-        macro_by_id = {macro["id"]: macro for macro in BUSINESS_MACROS}
+        macro_by_id = runtime.macro_by_id
         pool_size = sum(int(module["userCount"]) for module in modules_cfg)
         total_concurrency = sum(int(module["concurrency"]) for module in modules_cfg)
         original_max = int(self.runner.max_browsers)

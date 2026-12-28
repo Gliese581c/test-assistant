@@ -23,6 +23,7 @@ from typing import Any
 
 from urllib.parse import urlparse
 
+from .action_asset_runtime import ActionAssetRuntime, build_builtin_snapshot
 from .planner import validate_readonly_cell
 from .runner import OperationRunner, is_transient_login_error
 from .self_heal import MacroHealer
@@ -422,10 +423,12 @@ def _public_scenario(spec: dict[str, Any]) -> dict[str, Any]:
 
 
 class SimulationService:
-    def __init__(self, settings: Any, store: Store, runner: OperationRunner) -> None:
+    def __init__(self, settings: Any, store: Store, runner: OperationRunner, assets: Any | None = None) -> None:
         self.settings = settings
         self.store = store
         self.runner = runner
+        self.assets = assets
+        self._fallback_runtime: ActionAssetRuntime | None = None
         self.macro_healer = MacroHealer(settings.repo_root)
         self.write_lab_url = ""
         self._controls: dict[str, _Control] = {}
@@ -433,6 +436,17 @@ class SimulationService:
         self.login_gate = threading.BoundedSemaphore(LOGIN_GATE_LIMIT)
         self.cold_login_gate = self.login_gate
         self.login_backoff_range_ms = LOGIN_RETRY_BACKOFF_RANGE_MS
+
+    @property
+    def runtime(self) -> ActionAssetRuntime:
+        """Active action-asset runtime; services without an asset service use builtin assets."""
+        if self.assets is not None:
+            return self.assets.runtime
+        runtime = self._fallback_runtime
+        if runtime is None:
+            runtime = ActionAssetRuntime(build_builtin_snapshot(None), {"id": "", "label": "内置初始版本", "kind": "builtin", "mode": "builtin"})
+            self._fallback_runtime = runtime
+        return runtime
 
     # -- policy / presets -----------------------------------------------------
     def get_policy(self) -> dict[str, Any]:
@@ -530,13 +544,17 @@ class SimulationService:
 
     def catalog(self) -> dict[str, Any]:
         state = self._profile_state()
-        license_index = load_license_tag_index(getattr(self.settings, "standard_actions_file", None))
+        runtime = self.runtime
+        license_index = runtime.license_index
         def license_fields(action_id: str) -> dict[str, Any]:
-            return dict(license_index.get(action_id, {"licenseTags": [], "licenseTagStatus": ""}))
+            info = license_index.get(action_id)
+            return dict(info) if info is not None else {"licenseTags": [], "licenseTagStatus": ""}
+        def macro_mapping(macro_id: str) -> dict[str, Any]:
+            return runtime.macro_module.get(macro_id) or {"moduleId": "", "moduleName": "", "review": False}
         eligible_count = int(state["eligibleCount"])
         scenarios: list[dict[str, Any]] = []
-        for spec in SCENARIOS:
-            item = _public_scenario(spec)
+        for spec in runtime.scenarios:
+            item = runtime.public_scenario(spec)
             if spec.get("requiresWrite") and not self._write_lab_allowed():
                 item["ready"] = False
                 item["unavailableReason"] = "隔离写入实验室未就绪：仅支持本机 /write-lab 合成对象地址。"
@@ -549,42 +567,49 @@ class SimulationService:
             worker_count = max(1, min(int(self.runner.max_browsers), int(INTENSITIES[spec["defaultIntensity"]]["concurrencyMax"]), max(1, item["recommendedUsers"])))
             item["estimatedDurationMs"] = self._estimate_duration_ms(max(1, item["recommendedUsers"]), spec["defaultIntensity"], worker_count)
             scenarios.append(item)
+        def p2_extra(macro: dict[str, Any]) -> dict[str, Any]:
+            if macro["batch"] != "P2":
+                return {}
+            action = runtime.action_by_id.get(macro["actionId"]) or {}
+            return {"module": macro.get("module") or action.get("business_module") or "", "route": macro.get("route") or ""}
         enabled_macros = [
             {"id": m["id"], "title": m["title"], "description": m["description"], "method": m["method"], "batch": m["batch"], "readOnly": True,
-             **license_fields(m["id"]),
-             "licenseModuleId": MACRO_MODULE[m["id"]]["moduleId"], "licenseModule": MACRO_MODULE[m["id"]]["moduleName"],
-             "moduleReview": bool(MACRO_MODULE[m["id"]]["review"]),
-             **({"module": m["module"], "route": m["route"]} if m["batch"] == "P2" else {})}
-            for m in READONLY_MACROS
+             **license_fields(m["actionId"]),
+             "licenseModuleId": macro_mapping(m["id"])["moduleId"], "licenseModule": macro_mapping(m["id"])["moduleName"],
+             "moduleReview": bool(macro_mapping(m["id"])["review"]),
+             **p2_extra(m)}
+            for m in runtime.readonly_macros
         ]
-        grouped_macro_ids = module_macro_ids(READONLY_MACROS)
+        grouped_macro_ids = runtime.module_macro_ids()
         module_catalog: list[dict[str, Any]] = []
-        for module in LICENSE_MODULES:
-            ids = grouped_macro_ids[module["id"]]
+        for module in runtime.modules:
+            ids = grouped_macro_ids.get(module["id"], [])
             module_catalog.append({
-                **module,
+                "id": module["id"], "name": module["name"], "order": module["order"],
                 "macroIds": ids,
-                "calibratedMacroIds": [mid for mid in ids if MACRO_BY_ID[mid]["batch"] != "P2"],
-                "reviewMacroIds": [mid for mid in ids if MACRO_MODULE[mid]["review"]],
+                "calibratedMacroIds": [mid for mid in ids if runtime.macro_by_id.get(mid, {}).get("calibrated")],
+                "reviewMacroIds": [mid for mid in ids if runtime.macro_module.get(mid, {}).get("review")],
             })
         p2_macros = [m for m in enabled_macros if m["batch"] == "P2"]
         write_macros = [
-            {"id": m["id"], "title": m["title"], "description": m["description"], "method": m["method"], "batch": "write", "module": m["module"], "actionType": m["actionType"], "readOnly": False, "requiresIsolation": True, "requiresConfirm": True}
-            | license_fields(m["id"])
-            for m in WRITE_MACROS
+            {"id": m["id"], "title": m["title"], "description": m["description"], "method": m["method"], "batch": "write", "module": m.get("module", ""), "actionType": m.get("actionType", ""), "readOnly": False, "requiresIsolation": True, "requiresConfirm": True}
+            | license_fields(m["actionId"])
+            for m in runtime.write_macros
         ]
+        g0p0p1_macros = [m for m in enabled_macros if m["batch"] != "P2"]
+        batch_counts = Counter(m["batch"] for m in runtime.readonly_macros)
         batches = [
-            {"id": "G0P0P1", "title": "G0 + P0 + P1 只读业务宏（已启用）", "status": "enabled", "macroCount": len(BUSINESS_MACROS),
-             "description": "G0 5 + P0 15 + P1 30 只读业务动作；通过 目标系统 列表/详情页面读取，不写业务数据。", "macros": [m for m in enabled_macros if m["batch"] != "P2"]},
-            {"id": "P2", "title": "P2 长尾只读 · 业务宏（已启用）", "status": "enabled", "macroCount": len(P2_MACROS),
-             "description": "P2 111 个长尾只读页面探查；默认模块级路由映射，未逐条核对 目标系统 后台方法，不触发导出/下载/写入。", "macros": p2_macros},
-            {"id": "write", "title": "写入类（仅隔离合成对象实验室）", "status": "isolated" if self._write_lab_allowed() else "requires_isolation", "macroCount": len(WRITE_MACROS),
-             "description": "166 个核心写入类演练宏；只在 /write-lab 合成对象上执行新增/修改/修订/检出检入/删除并回读，不连接真实目标系统；启动必须 confirmWrites=true。", "macros": write_macros},
+            {"id": "G0P0P1", "title": "G0 + P0 + P1 只读业务宏（已启用）", "status": "enabled", "macroCount": len(g0p0p1_macros),
+             "description": f"G0 {batch_counts.get('G0', 0)} + P0 {batch_counts.get('P0', 0)} + P1 {batch_counts.get('P1', 0)} 只读业务动作；通过 目标系统 列表/详情页面读取，不写业务数据。", "macros": g0p0p1_macros},
+            {"id": "P2", "title": "P2 长尾只读 · 业务宏（已启用）", "status": "enabled", "macroCount": len(p2_macros),
+             "description": f"P2 {len(p2_macros)} 个长尾只读页面探查；默认模块级路由映射，未逐条核对 目标系统 后台方法，不触发导出/下载/写入。", "macros": p2_macros},
+            {"id": "write", "title": "写入类（仅隔离合成对象实验室）", "status": "isolated" if self._write_lab_allowed() else "requires_isolation", "macroCount": len(write_macros),
+             "description": f"{len(write_macros)} 个核心写入类演练宏；只在 /write-lab 合成对象上执行新增/修改/修订/检出检入/删除并回读，不连接真实目标系统；启动必须 confirmWrites=true。", "macros": write_macros},
             {"id": "side-effects", "title": "副作用", "status": "blocked", "macroCount": 6,
              "description": "生成/下发/投料/基线/发 外部系统 / 编码等，不做。", "macros": []},
         ]
         ready = [s for s in scenarios if s["ready"]]
-        default_scenario = ready[0] if ready else scenarios[0]
+        default_scenario = ready[0] if ready else (scenarios[0] if scenarios else {"id": "", "recommendedUsers": 0, "defaultIntensity": "standard"})
         default_users = min(default_scenario["recommendedUsers"] or 0, eligible_count)
         return {
             "profiles": state,
@@ -606,14 +631,15 @@ class SimulationService:
                 "totalAccounts": state["totalAccounts"], "dwellEnabled": self.settings.dwell is not None,
                 "loginEnabled": self.settings.login is not None, "targetUrl": self.settings.target_url,
             },
+            "assetVersion": runtime.version_summary(),
             "note": README_NOTE,
         }
 
     # -- start / control ------------------------------------------------------
     def _scenario(self, scenario_id: str) -> dict[str, Any]:
-        for spec in SCENARIOS:
-            if spec["id"] == scenario_id:
-                return spec
+        spec = self.runtime.get_scenario(scenario_id)
+        if spec is not None:
+            return spec
         raise SimulationError("未知场景：" + str(scenario_id)[:80])
 
     def start(self, payload: Any) -> dict[str, Any]:
@@ -621,10 +647,13 @@ class SimulationService:
             raise SimulationError("请求体必须是 JSON 对象")
         if self.store.has_active_resident_run():
             raise SimulationError("常驻活跃正在运行，请先停止常驻后再启动一次性模拟或隔离写入实验")
+        runtime = self.runtime
         scenario_id = payload.get("scenarioId")
         if not isinstance(scenario_id, str) or scenario_id.strip() == "":
             raise SimulationError("缺少 scenarioId")
-        spec = self._scenario(scenario_id.strip())
+        spec = runtime.get_scenario(scenario_id.strip())
+        if spec is None:
+            raise SimulationError("未知场景：" + str(scenario_id.strip())[:80])
         state = self._profile_state()
         eligible_count = int(state["eligibleCount"])
         if eligible_count <= 0:
@@ -642,7 +671,7 @@ class SimulationService:
         if not isinstance(intensity_id, str) or intensity_id not in INTENSITIES:
             raise SimulationError("intensity 必须是 light / standard / peak")
         if "modules" in payload:
-            return self._start_module_mode(payload, spec, eligible_count, intensity_id)
+            return self._start_module_mode(payload, spec, eligible_count, intensity_id, runtime)
         raw_user_ids = payload.get("userIds")
         specified_ids: list[str] | None = None
         if raw_user_ids is not None:
@@ -683,10 +712,8 @@ class SimulationService:
         preset = INTENSITIES[intensity_id]
         policy = self.get_policy()
         accounts_by_id = {account.user_id: account for account in self.runner.accounts_private()}
-        macro_by_id = ALL_MACRO_BY_ID
+        macro_by_id = runtime.all_macro_by_id
         allowed_macro_ids = list(spec["macros"])
-        if scenario_id.strip() == "daily-readonly":
-            allowed_macro_ids = list(ALL_READONLY_IDS)
         for macro_id in allowed_macro_ids:
             if macro_id not in macro_by_id:
                 raise SimulationError("场景引用了未备案的宏：" + macro_id)
@@ -751,7 +778,7 @@ class SimulationService:
             })
         estimated = self._estimate_duration_ms(raw_count, intensity_id, worker_count)
         config = {
-            "scenario": _public_scenario(spec), "intensity": {
+            "scenario": runtime.public_scenario(spec), "assetVersion": runtime.version_summary(), "intensity": {
                 key: value for key, value in preset.items() if key != "delayRangeMs"
             },
             "macros": [{"id": m["id"], "title": m["title"]} for m in macro_list],
@@ -785,12 +812,14 @@ class SimulationService:
         thread.start()
         return self.get(sim_id)
 
-    def _start_module_mode(self, payload: dict[str, Any], spec: dict[str, Any], eligible_count: int, intensity_id: str) -> dict[str, Any]:
+    def _start_module_mode(self, payload: dict[str, Any], spec: dict[str, Any], eligible_count: int, intensity_id: str, runtime: ActionAssetRuntime | None = None) -> dict[str, Any]:
         """Validate daily per-module configuration and launch concurrency-capped plans."""
+        runtime = runtime or self.runtime
         raw_modules = payload.get("modules")
-        if not isinstance(raw_modules, list) or not (1 <= len(raw_modules) <= 4):
-            raise SimulationError("modules 必须是 1–4 个功能模块配置项组成的非空数组")
-        modules_by_id = {item["id"]: item for item in LICENSE_MODULES}
+        max_modules = max(1, len(runtime.modules))
+        if not isinstance(raw_modules, list) or not (1 <= len(raw_modules) <= max_modules):
+            raise SimulationError(f"modules 必须是 1–{max_modules} 个功能模块配置项组成的非空数组")
+        modules_by_id = runtime.module_by_id
         accounts_by_id = {account.user_id: account for account in self.runner.accounts_private()}
         normalized: list[dict[str, Any]] = []
         seen_modules: set[str] = set()
@@ -815,10 +844,10 @@ class SimulationService:
             macro_ids = [value.strip() for value in raw_macro_ids]
             if len(set(macro_ids)) != len(macro_ids):
                 raise SimulationError(f"模块「{name}」的 macroIds 不能包含重复宏")
-            unknown = [macro_id for macro_id in macro_ids if macro_id not in MACRO_MODULE]
+            unknown = [macro_id for macro_id in macro_ids if macro_id not in runtime.macro_by_id]
             if unknown:
                 raise SimulationError(f"模块「{name}」的 macroIds 包含未备案的只读宏：" + ", ".join(unknown[:3]))
-            wrong_module = [macro_id for macro_id in macro_ids if MACRO_MODULE[macro_id]["moduleId"] != mid]
+            wrong_module = [macro_id for macro_id in macro_ids if runtime.macro_module.get(macro_id, {}).get("moduleId") != mid]
             if wrong_module:
                 raise SimulationError(f"模块「{name}」的 macroIds 包含不属于该模块的宏：" + ", ".join(wrong_module[:3]))
             raw_user_ids = item.get("userIds")
@@ -869,7 +898,7 @@ class SimulationService:
         quotas: Counter[str] = Counter()
         account_index = 0
         for module in normalized:
-            macro_list = [MACRO_BY_ID[macro_id] for macro_id in module["macroIds"]]
+            macro_list = [runtime.macro_by_id[macro_id] for macro_id in module["macroIds"]]
             for macro in macro_list:
                 union_macros.setdefault(macro["id"], macro)
             for uid in module["userIds"]:
@@ -897,7 +926,7 @@ class SimulationService:
         worker_count = max(1, min(int(self.runner.max_browsers), total_concurrency, total_users))
         estimated = self._estimate_duration_ms(total_users, intensity_id, worker_count)
         config = {
-            "scenario": _public_scenario(spec), "intensity": {key: value for key, value in preset.items() if key != "delayRangeMs"},
+            "scenario": runtime.public_scenario(spec), "assetVersion": runtime.version_summary(), "intensity": {key: value for key, value in preset.items() if key != "delayRangeMs"},
             "moduleMode": True, "modules": normalized,
             "macros": [{"id": macro["id"], "title": macro["title"]} for macro in macro_list_union],
             "macroIds": macro_ids_union, "macroCount": len(macro_list_union),
@@ -1801,7 +1830,7 @@ class SimulationService:
                 row["failed"] += 1
         macro_rows = list(macro_rows_map.values())
         triggered = sum(1 for row in macro_rows if row["attempts"] > 0)
-        enabled_count = len([row for row in macro_rows if row["id"] in MACRO_BY_ID]) or len(macro_rows)
+        enabled_count = len(macro_rows)
         # recent steps safe view
         ordered_steps = sorted(steps, key=lambda item: str(item.get("started_at") or ""), reverse=True)[:8]
         recent_steps = []

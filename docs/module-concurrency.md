@@ -2,6 +2,8 @@
 
 当前工作台的日常只读活跃、常驻活跃按通用功能模块目录的功能模块下拉（`moduleKey` 字典）组织宏、账号与并发；隔离写入实验 `/write-lab` 不参与模块配置。
 
+> 下表为**内置初始版本**的模块与宏数据；导入动作数据包后，模块目录、归属、校准/待复核标记与常驻可用宏以活动资产版本为准（见 [动作资产中心](action-assets.md)），账号归属与运行前并发配置规则不变。
+
 ## 模块与宏归属
 
 | 功能模块（页面原名） | 模块码 | 日常只读（全部） | 常驻已校准 G0/P0/P1 |
@@ -13,7 +15,7 @@
 | 合计 | | 161 | 50 |
 
 - 155 个宏由动作库历史 `license_packages` 与功能模块目录聚合明细确认；6 个未映射宏按建议归类并在界面标「待复核」：模块 A 2（ACT-0034 P1、ACT-0182 P2），模块 D 4（ACT-0104、ACT-0274、ACT-0091、ACT-0153，均 P2）。
-- 数据源：工作区 `local-data/module-catalog.json`；运行时静态映射在 `apps/assistant/src/test_assistant/simulation_modules.py`（`LICENSE_MODULES`/`MACRO_MODULE`/`CALIBRATED_MACRO_IDS` 与 helper）。
+- 内置版本数据源：工作区 `local-data/module-catalog.json`；静态映射在 `apps/assistant/src/test_assistant/simulation_modules.py`（`LICENSE_MODULES`/`MACRO_MODULE`/`CALIBRATED_MACRO_IDS` 与 helper）；导入后由活动资产运行时接管。
 - `GET /api/sim/catalog` 新增顶层 `modules[]`（`id/name/order/macroIds/calibratedMacroIds/reviewMacroIds`）与 `moduleLimits={maxAccounts:64,maxConcurrencyTotal:64}`；`macros.enabled[]` 附 `licenseModuleId/licenseModule/moduleReview`。`GET /api/accounts` 每项附 `eligible`。
 
 ## 配置模型与约束
