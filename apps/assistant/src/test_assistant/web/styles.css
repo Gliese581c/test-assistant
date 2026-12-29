@@ -1261,6 +1261,7 @@ html.desktop-shell .resident-panel-foot { padding: 8px 15px 9px; }
 .target-url-input { width: 100%; height: 42px; padding: 0 12px; border: 1px solid #d2d2d7; border-radius: 10px; background: #fff; color: var(--ink); font-family: var(--font-mono); font-size: 13px; }
 .target-url-input:focus { border-color: #0a84ff; box-shadow: 0 0 0 3px rgba(10, 132, 255, .16); outline: none; }
 .target-url-input[aria-invalid="true"] { border-color: var(--red); }
+.target-domains-input { height: auto; min-height: 78px; padding: 9px 12px; line-height: 1.5; resize: vertical; }
 .target-help { color: var(--soft); font-size: 12px; line-height: 1.5; }
 .target-error { color: var(--red); font-size: 12px; line-height: 1.5; }
 .target-error.hidden { display: none; }

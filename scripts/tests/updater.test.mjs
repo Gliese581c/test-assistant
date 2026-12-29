@@ -60,6 +60,7 @@ class FakeTransport {
     this.downloadError = null;
     this.downloadStatus = 200;
     this.downloadHandler = null;
+    this.ignoreRange = false;
     this.chunkDelayMs = 1;
     this.chunkSize = 9;
     this.asset = Buffer.from(GOOD_ASSET);
@@ -97,7 +98,8 @@ class FakeTransport {
     throw new Error('Unexpected fetch URL in fake transport: ' + url);
   }
 
-  async sendChunks(buffer, options) {
+  async sendChunks(buffer, options, statusCode = 200, headers = {}) {
+    await options.onResponse?.({ statusCode, headers });
     let bytes = 0;
     for (let offset = 0; offset < buffer.length; offset += this.chunkSize) {
       if (options.signal && options.signal.aborted) throw Object.assign(new Error('aborted'), { name: 'AbortError' });
@@ -106,7 +108,7 @@ class FakeTransport {
       bytes += chunk.length;
       if (this.chunkDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, this.chunkDelayMs));
     }
-    return { statusCode: 200, headers: {}, bytes };
+    return { statusCode, headers, bytes };
   }
 
   async download(url, options = {}) {
@@ -115,7 +117,13 @@ class FakeTransport {
     if (this.downloadHandler !== null) return await this.downloadHandler(options);
     if (this.downloadError !== null) throw this.downloadError;
     if (this.downloadStatus !== 200) return { statusCode: this.downloadStatus, headers: {}, bytes: 0 };
-    return await this.sendChunks(this.asset, options);
+    const rangeStart = Number.isInteger(options.rangeStart) ? options.rangeStart : 0;
+    if (rangeStart > 0 && options.headers && options.headers.Range === 'bytes=' + String(rangeStart) + '-') {
+      if (this.ignoreRange) return await this.sendChunks(this.asset, options, 200, {});
+      const headers = { 'content-range': 'bytes ' + String(rangeStart) + '-' + String(this.asset.length - 1) + '/' + String(this.asset.length) };
+      return await this.sendChunks(this.asset.subarray(rangeStart), options, 206, headers);
+    }
+    return await this.sendChunks(this.asset, options, 200, {});
   }
 }
 
@@ -536,7 +544,7 @@ test('network/disk/write failures map to simple Chinese retryable download error
   assert.equal(lowDisk.transport.calls.some((call) => call.kind === 'download'), false);
 });
 
-test('cancelDownload aborts an in-flight download, removes partial, returns available, and permits retry', async (t) => {
+test('cancelDownload aborts an in-flight download, keeps partial for resume, returns available, and resumes on retry', async (t) => {
   const h = makeHarness(t);
   await h.manager.check();
   h.transport.downloadHandler = async (options) => {
@@ -559,13 +567,86 @@ test('cancelDownload aborts an in-flight download, removes partial, returns avai
   assert.equal(downloadCall.options.signal.aborted, true);
   const finalPath = path.join(h.tmp, 'updates', '0.2.0', 'TestAssistant-Setup-0.2.0.exe');
   assert.equal(fs.existsSync(finalPath), false);
-  assert.equal(fs.existsSync(finalPath + '.partial'), false);
+  assert.deepEqual(fs.readFileSync(finalPath + '.partial'), GOOD_ASSET.subarray(0, 5));
   assert.ok(h.states.some((state) => state.phase === 'available'));
   assert.equal((await h.manager.cancelDownload()).phase, 'available');
   h.transport.downloadHandler = null;
-  await h.manager.startDownload();
+  const resumed = await h.manager.startDownload();
+  assert.equal(resumed.progress.received, 5);
   await waitFor(() => h.manager.publicState().phase === 'ready' && h.manager.downloadPromise === null, { label: 'retry after cancel' });
-  assert.equal(fs.existsSync(finalPath), true);
+  const downloads = h.transport.calls.filter((call) => call.kind === 'download');
+  assert.equal(downloads.length, 2);
+  assert.equal(downloads[1].headers.Range, 'bytes=5-');
+  assert.equal(downloads[1].options.rangeStart, 5);
+  assert.deepEqual(fs.readFileSync(finalPath), GOOD_ASSET);
+  assert.equal(fs.existsSync(finalPath + '.partial'), false);
+});
+
+test('interrupted download keeps partial and resumes with Range from the received offset', async (t) => {
+  const h = makeHarness(t);
+  await h.manager.check();
+  let first = true;
+  h.transport.downloadHandler = async (options) => {
+    if (first) {
+      first = false;
+      await options.onChunk(GOOD_ASSET.subarray(0, 7));
+      throw Object.assign(new Error('socket reset'), { code: 'ECONNRESET' });
+    }
+    return null;
+  };
+  await h.manager.startDownload();
+  await waitFor(() => h.manager.publicState().phase === 'error' && h.manager.downloadPromise === null, { label: 'interrupted error' });
+  const state = h.manager.publicState();
+  assert.equal(state.error.code, 'DOWNLOAD_FAILED');
+  const dir = path.join(h.tmp, 'updates', '0.2.0');
+  const finalPath = path.join(dir, 'TestAssistant-Setup-0.2.0.exe');
+  const partialPath = finalPath + '.partial';
+  assert.equal(fs.existsSync(finalPath), false);
+  assert.deepEqual(fs.readFileSync(partialPath), GOOD_ASSET.subarray(0, 7));
+  h.transport.downloadHandler = null;
+  const resumed = await h.manager.startDownload();
+  assert.equal(resumed.phase, 'downloading');
+  assert.equal(resumed.progress.received, 7);
+  await waitFor(() => h.manager.publicState().phase === 'ready' && h.manager.downloadPromise === null, { label: 'resumed ready' });
+  const downloads = h.transport.calls.filter((call) => call.kind === 'download');
+  assert.equal(downloads.length, 2);
+  assert.equal(downloads[0].headers.Range, undefined);
+  assert.equal(downloads[1].headers.Range, 'bytes=7-');
+  assert.equal(downloads[1].options.rangeStart, 7);
+  assert.deepEqual(fs.readFileSync(finalPath), GOOD_ASSET);
+  assert.equal(fs.existsSync(partialPath), false);
+});
+
+test('server ignoring Range resets the partial file and completes a full download', async (t) => {
+  const h = makeHarness(t);
+  await h.manager.check();
+  const dir = path.join(h.tmp, 'updates', '0.2.0');
+  fs.mkdirSync(dir, { recursive: true });
+  const finalPath = path.join(dir, 'TestAssistant-Setup-0.2.0.exe');
+  const partialPath = finalPath + '.partial';
+  fs.writeFileSync(partialPath, GOOD_ASSET.subarray(0, 5));
+  h.transport.ignoreRange = true;
+  await h.manager.startDownload();
+  await waitFor(() => h.manager.publicState().phase === 'ready' && h.manager.downloadPromise === null, { label: 'full after ignored range' });
+  const downloads = h.transport.calls.filter((call) => call.kind === 'download');
+  assert.equal(downloads.length, 1);
+  assert.equal(downloads[0].headers.Range, 'bytes=5-');
+  assert.deepEqual(fs.readFileSync(finalPath), GOOD_ASSET);
+  assert.equal(fs.existsSync(partialPath), false);
+});
+
+test('a complete partial is verified without another network request', async (t) => {
+  const h = makeHarness(t);
+  await h.manager.check();
+  const dir = path.join(h.tmp, 'updates', '0.2.0');
+  fs.mkdirSync(dir, { recursive: true });
+  const finalPath = path.join(dir, 'TestAssistant-Setup-0.2.0.exe');
+  fs.writeFileSync(finalPath + '.partial', GOOD_ASSET);
+  await h.manager.startDownload();
+  await waitFor(() => h.manager.publicState().phase === 'ready' && h.manager.downloadPromise === null, { label: 'complete partial ready' });
+  assert.equal(h.transport.calls.filter((call) => call.kind === 'download').length, 0);
+  assert.deepEqual(fs.readFileSync(finalPath), GOOD_ASSET);
+  assert.equal(fs.existsSync(finalPath + '.partial'), false);
 });
 
 test('automatic checks start after the injected delay, repeat on the interval, stay silent/check-only, and never override ready/downloading', async (t) => {
@@ -609,7 +690,7 @@ test('automatic checks start after the injected delay, repeat on the interval, s
   assert.equal(manual.transport.calls.filter((call) => call.kind === 'download').length, 2);
 });
 
-test('startup cleanup removes stale partial/tmp files but keeps verified installers', (t) => {
+test('startup cleanup removes stale tmp files but keeps resumable partial and verified installers', (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ta-updater-clean-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const dir = path.join(tmp, 'updates', '0.2.0');
@@ -620,7 +701,7 @@ test('startup cleanup removes stale partial/tmp files but keeps verified install
   fs.writeFileSync(path.join(tmp, 'updates', 'state.json'), '{}');
   const manager = new UpdateManager({ currentVersion: '0.1.0', userData: tmp, transport: new FakeTransport(), checkReadiness: async () => ({ busy: false, reasons: [] }), log: () => undefined });
   t.after(() => manager.dispose());
-  assert.equal(fs.existsSync(path.join(dir, 'TestAssistant-Setup-0.2.0.exe.partial')), false);
+  assert.equal(fs.readFileSync(path.join(dir, 'TestAssistant-Setup-0.2.0.exe.partial'), 'utf8'), 'partial');
   assert.equal(fs.existsSync(path.join(dir, 'install-status.json.tmp')), false);
   assert.equal(fs.readFileSync(path.join(dir, 'TestAssistant-Setup-0.2.0.exe'), 'utf8'), 'verified-old');
   assert.equal(fs.existsSync(path.join(tmp, 'updates', 'state.json')), true);
@@ -906,6 +987,19 @@ test('streaming transport enforces HTTPS/host/redirect/size/timeout/idle/abort r
       setTimeout(() => response.end('def'), 10);
       return;
     }
+    if (pathname === '/range') {
+      const body = Buffer.from('abcdef');
+      const match = /^bytes=(\d+)-$/.exec(String(request.headers.range ?? ''));
+      if (match) {
+        const start = Number(match[1]);
+        response.writeHead(206, { 'content-type': 'application/octet-stream', 'content-length': String(body.length - start), 'content-range': 'bytes ' + String(start) + '-' + String(body.length - 1) + '/' + String(body.length) });
+        response.end(body.subarray(start));
+        return;
+      }
+      response.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': String(body.length) });
+      response.end(body);
+      return;
+    }
     if (pathname === '/slow') return;
     if (pathname === '/idle') { response.writeHead(200, { 'content-type': 'text/plain' }); response.write('part'); return; }
     response.writeHead(404); response.end('x');
@@ -932,6 +1026,17 @@ test('streaming transport enforces HTTPS/host/redirect/size/timeout/idle/abort r
   const download = await transport.download(origin + '/chunks', { expectedBytes: 6, maxBytes: 6, timeoutMs: 500, idleTimeoutMs: 500, onChunk: (chunk) => { chunks.push(Buffer.from(chunk)); } });
   assert.equal(download.bytes, 6);
   assert.equal(Buffer.concat(chunks).toString('utf8'), 'abcdef');
+  const rangedChunks = [];
+  let rangeStatus = 0;
+  const ranged = await transport.download(origin + '/range', {
+    headers: { Range: 'bytes=3-' }, rangeStart: 3, expectedBytes: 6, maxBytes: 6, timeoutMs: 500, idleTimeoutMs: 500,
+    onResponse: (info) => { rangeStatus = info.statusCode; },
+    onChunk: (chunk) => { rangedChunks.push(Buffer.from(chunk)); },
+  });
+  assert.equal(rangeStatus, 206);
+  assert.equal(ranged.statusCode, 206);
+  assert.equal(ranged.bytes, 3);
+  assert.equal(Buffer.concat(rangedChunks).toString('utf8'), 'def');
   const controller = new AbortController();
   const aborted = transport.download(origin + '/idle', { signal: controller.signal, timeoutMs: 500, idleTimeoutMs: 5000, maxBytes: 100, onChunk: () => undefined });
   setTimeout(() => controller.abort(), 30);

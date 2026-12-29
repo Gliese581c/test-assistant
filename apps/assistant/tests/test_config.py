@@ -10,8 +10,11 @@ import test_assistant.config as config_module
 from test_assistant.config import (
     DEFAULT_TARGET_URL,
     MAX_TARGET_URL_LENGTH,
+    AllowedDomainsError,
     Settings,
     TargetConfigError,
+    normalize_allowed_domain_pattern,
+    normalize_allowed_domains,
     target_domain_pattern,
     update_target_config,
     validate_target_url,
@@ -310,3 +313,52 @@ def test_frozen_settings_use_bundled_worker_runtime_and_resources(tmp_path, monk
     assert user_settings.bundle_root == bundle.resolve()
     assert user_settings.data_dir == home.resolve() / "data"
     assert user_settings.standard_actions_file == (bundle / "resources" / "action-library.json").resolve()
+
+
+def test_allowed_domains_validation_and_saved_config_roundtrip(tmp_path, monkeypatch) -> None:
+    monkeypatch.delenv("TEST_ASSISTANT_TARGET_URL", raising=False)
+    monkeypatch.delenv("TEST_ASSISTANT_ALLOWED_DOMAINS", raising=False)
+    assert normalize_allowed_domain_pattern("gateway.example.test") == "https://gateway.example.test"
+    assert normalize_allowed_domain_pattern(" https://API.Example.test:8443/ ") == "https://api.example.test"
+    assert normalize_allowed_domain_pattern("http://[::1]:8765") == "http://[::1]"
+    assert normalize_allowed_domain_pattern("https://*.example.test") == "https://*.example.test"
+    assert normalize_allowed_domain_pattern("例子.测试") == "https://xn--fsqu00a.xn--0zwm56d"
+    assert normalize_allowed_domains(("a.example.test", "https://A.example.test")) == ("https://a.example.test",)
+    for bad in ("", "ftp://bad.example.test", "https://user:pass@bad.example.test", "https://bad.example.test/path", "https://bad.example.test?x=1", "*", "https://*.test", "https://*", 3):
+        with pytest.raises(AllowedDomainsError):
+            normalize_allowed_domain_pattern(bad)
+    with pytest.raises(AllowedDomainsError):
+        normalize_allowed_domains("https://ok.example.test")
+    with pytest.raises(AllowedDomainsError):
+        normalize_allowed_domains([f"https://a{i}.example.test" for i in range(65)])
+
+    repo = tmp_path / "repo-allowed"
+    repo.mkdir()
+    config_path = repo / "config.local.json"
+    config_path.write_text(json.dumps({"llm": {"model": "fake-model"}, "targetUrl": "https://old.example.test/a", "other": 1}), encoding="utf-8")
+    update_target_config(repo, "https://new.example.test/app", allowed_domains=("API.Example.test", "https://*.example.test", "https://api.example.test"))
+    saved = json.loads(config_path.read_text(encoding="utf-8"))
+    assert saved["targetUrl"] == "https://new.example.test/app"
+    assert saved["allowedDomains"] == ["https://api.example.test", "https://*.example.test"]
+    assert saved["llm"] == {"model": "fake-model"} and saved["other"] == 1
+    settings = Settings.create(repo_root=repo, data_dir=tmp_path / "data-allowed")
+    assert settings.custom_allowed_domains == ("https://api.example.test", "https://*.example.test")
+    for pattern in [*settings.custom_allowed_domains, "https://new.example.test"]:
+        assert pattern in settings.allowed_domains
+    assert "https://old.example.test" not in settings.allowed_domains
+
+    monkeypatch.setenv("TEST_ASSISTANT_ALLOWED_DOMAINS", "https://env.example.test")
+    merged = Settings.create(repo_root=repo, data_dir=tmp_path / "data-merged")
+    assert merged.custom_allowed_domains == ("https://env.example.test", "https://api.example.test", "https://*.example.test")
+    assert "https://env.example.test" in merged.allowed_domains
+    monkeypatch.delenv("TEST_ASSISTANT_ALLOWED_DOMAINS")
+    cli_extra = Settings.create(repo_root=repo, data_dir=tmp_path / "data-cli", allowed_domains=(*config_module.DEFAULT_ALLOWED_DOMAINS, "https://cli.example.test"))
+    assert cli_extra.custom_allowed_domains[0] == "https://cli.example.test"
+    assert "https://cli.example.test" in cli_extra.allowed_domains
+
+    update_target_config(repo, "https://new.example.test/app", allowed_domains=())
+    cleared = json.loads(config_path.read_text(encoding="utf-8"))
+    assert "allowedDomains" not in cleared
+    config_path.write_text(json.dumps({"targetUrl": "https://saved.example.test/app", "allowedDomains": ["https://ok.example.test", "ftp://bad.example.test", 5]}), encoding="utf-8")
+    tolerant = Settings.create(repo_root=repo, data_dir=tmp_path / "data-tolerant")
+    assert tolerant.custom_allowed_domains == ("https://ok.example.test",)

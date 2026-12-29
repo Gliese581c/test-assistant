@@ -1597,20 +1597,30 @@ test("auto-update CSS covers chip, banner, modal, progress and manual section wi
   assert.match(cssSource, /\.update-foot-actions \.modal-btn \{[^}]*min-height: 36px/);
 });
 
-test("target URL header chip opens configuration and persists selected address", async () => {
+test("target URL header chip opens configuration and persists target with allowed domains", async () => {
   const calls = [];
   const options = {
     api: async (url, init = {}) => {
       if (url !== "/api/settings/target") return undefined;
       const body = JSON.parse(init.body || "{}");
       calls.push({ method: init.method, body });
-      if (body.targetUrl.includes("blocked")) throw new Error("存在运行中的任务，请先停止当前任务后再修改目标地址");
-      return { targetUrl: body.targetUrl, loginEnabled: true };
+      if (body.targetUrl.includes("blocked")) {
+        const error = new Error("存在运行中的任务，请先停止当前任务后再修改目标地址");
+        error.code = "TARGET_UPDATE_FAILED";
+        throw error;
+      }
+      if (Array.isArray(body.allowedDomains) && body.allowedDomains.some((item) => String(item).includes("server-bad"))) {
+        const error = new Error("允许域名格式无效");
+        error.code = "INVALID_ALLOWED_DOMAINS";
+        throw error;
+      }
+      return { targetUrl: body.targetUrl, allowedDomains: body.allowedDomains || [], loginEnabled: true };
     },
   };
   const { rc, state, window: win, toasts } = createHarness(options);
   win.render = () => {};
   state.catalog.limits.targetUrl = "https://app.example.invalid/index";
+  state.catalog.limits.allowedDomains = [];
   let header = rc.renderHeader();
   assert.match(header, /class="hdr-chip target target-unset" data-action="rc-open-target"/);
   assert.match(header, /目标地址未配置/);
@@ -1621,11 +1631,15 @@ test("target URL header chip opens configuration and persists selected address",
   rc.openTargetModal();
   assert.equal(state.targetUi.open, true);
   assert.equal(state.targetUi.value, "", "placeholder target is not prefilled as a real address");
+  assert.equal(state.targetUi.allowedValue, "");
   let modal = rc.renderTargetModal();
   assert.match(modal, /data-modal="target"/);
   assert.match(modal, /配置目标地址/);
   assert.match(modal, /id="target-url-input"[^>]*value=""/);
   assert.match(modal, /当前为示例占位地址/);
+  assert.match(modal, /id="allowed-domains-input"/);
+  assert.match(modal, /附加允许域名/);
+  assert.match(modal, /data-allowed-domains-input="true"/);
   assert.match(win.renderModals(), /data-modal="target"/);
   assert.match(win.renderModals(), /data-action="rc-close-target"/);
 
@@ -1641,28 +1655,45 @@ test("target URL header chip opens configuration and persists selected address",
   assert.equal(state.targetUi.open, true);
   assert.match(rc.renderTargetModal(), /aria-invalid="true"/);
 
-  // saving updates the header and closes the modal
+  // allowed-domain validation normalizes entries and blocks bad patterns locally
+  for (const bad of ["ftp://bad.example.test", "https://user:pass@bad.example.test", "https://bad.example.test/path", "*", "https://*.test"]) {
+    assert.ok(rc.validateAllowedDomainsInput(bad).length > 0, bad);
+  }
+  assert.equal(rc.validateAllowedDomainsInput(""), "");
+  assert.deepEqual(Array.from(rc.normalizeAllowedDomainsInput("gateway.example.test\nhttps://*.example.test, https://API.Example.test:8443").values), ["https://gateway.example.test", "https://*.example.test", "https://api.example.test"]);
   state.targetUi.value = "https://target.example.test/console";
+  state.targetUi.allowedValue = "https://bad.example.test/path";
+  await rc.saveTargetUrl();
+  assert.equal(calls.length, 0);
+  assert.match(state.targetUi.allowedError, /只填写协议与域名/);
+  assert.equal(state.targetUi.open, true);
+  assert.match(rc.renderTargetModal(), /id="allowed-domains-error"[^>]*>允许域名/);
+
+  // saving updates the header, allowed domains and closes the modal
+  state.targetUi.allowedValue = "gateway.example.test\nhttps://*.example.test";
   await rc.saveTargetUrl();
   assert.equal(calls.length, 1);
   assert.equal(calls[0].method, "PUT");
-  assert.deepEqual(calls[0].body, { targetUrl: "https://target.example.test/console" });
+  assert.deepEqual(calls[0].body, { targetUrl: "https://target.example.test/console", allowedDomains: ["https://gateway.example.test", "https://*.example.test"] });
   assert.equal(state.targetUi.open, false);
   assert.equal(state.catalog.limits.targetUrl, "https://target.example.test/console");
+  assert.deepEqual(Array.from(state.catalog.limits.allowedDomains), ["https://gateway.example.test", "https://*.example.test"]);
   header = rc.renderHeader();
   assert.match(header, /class="hdr-chip target target-configured"/);
   assert.match(header, /class="target-chip-main" data-action="rc-open-target" aria-label="配置目标地址：https:\/\/target\.example\.test\/console"/);
   assert.match(header, /class="target-chip-open" href="https:\/\/target\.example\.test\/console"/);
   assert.match(header, /目标：https:\/\/target\.example\.test\/console/);
-  assert.ok(toasts.some((t) => /目标地址已保存/.test(t.message)));
+  assert.ok(toasts.some((t) => /目标地址和允许域名已保存/.test(t.message)));
 
-  // reopening prefills the saved address; server-side rejection keeps the dialog open with an inline error
+  // reopening prefills the saved address and allowed domains; server-side rejection keeps the dialog open
   rc.openTargetModal();
   assert.equal(state.targetUi.value, "https://target.example.test/console");
+  assert.equal(state.targetUi.allowedValue, "https://gateway.example.test\nhttps://*.example.test");
   modal = rc.renderTargetModal();
   assert.match(modal, /已配置/);
   assert.match(modal, /在新窗口打开/);
   assert.match(modal, /value="https:\/\/target\.example\.test\/console"/);
+  assert.match(modal, />https:\/\/gateway\.example\.test\nhttps:\/\/\*\.example\.test<\/textarea>/);
   state.targetUi.value = "https://blocked.example.test/";
   await rc.saveTargetUrl();
   assert.equal(calls.length, 2);
@@ -1670,6 +1701,14 @@ test("target URL header chip opens configuration and persists selected address",
   assert.match(state.targetUi.error, /运行中的任务/);
   assert.match(rc.renderTargetModal(), /运行中的任务/);
   assert.equal(state.catalog.limits.targetUrl, "https://target.example.test/console", "failed save keeps the previous target");
+  state.targetUi.value = "https://target.example.test/console";
+  state.targetUi.allowedValue = "https://server-bad.example.test";
+  await rc.saveTargetUrl();
+  assert.equal(calls.length, 3);
+  assert.equal(state.targetUi.open, true);
+  assert.equal(state.targetUi.error, "");
+  assert.match(state.targetUi.allowedError, /允许域名格式无效/);
+  assert.match(rc.renderTargetModal(), /id="allowed-domains-error"[^>]*>允许域名格式无效/);
   rc.closeTargetModal();
   assert.equal(state.targetUi.open, false);
 });

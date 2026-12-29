@@ -630,6 +630,7 @@ class SimulationService:
                 "maxBrowsers": int(self.runner.max_browsers), "eligibleCount": eligible_count,
                 "totalAccounts": state["totalAccounts"], "dwellEnabled": self.settings.dwell is not None,
                 "loginEnabled": self.settings.login is not None, "targetUrl": self.settings.target_url,
+                "allowedDomains": list(self.settings.custom_allowed_domains),
             },
             "assetVersion": runtime.version_summary(),
             "note": README_NOTE,

@@ -18,6 +18,8 @@ from urllib.parse import urlsplit
 
 LOGGER = logging.getLogger("test_assistant.config")
 MAX_TARGET_URL_LENGTH = 2048
+MAX_ALLOWED_DOMAIN_LENGTH = 512
+MAX_ALLOWED_DOMAIN_COUNT = 64
 
 
 DEFAULT_ALLOWED_DOMAINS: tuple[str, ...] = (
@@ -131,6 +133,66 @@ def target_domain_pattern(target_url: str) -> str:
     return f"{parsed.scheme.lower()}://{_hostname_to_ascii(hostname)}"
 
 
+class AllowedDomainsError(ValueError):
+    """Raised when a manually configured allowed-domain entry is invalid."""
+
+
+def normalize_allowed_domain_pattern(raw: Any) -> str:
+    """Normalize one manual allowlist pattern to scheme://host (optionally *.host)."""
+    if not isinstance(raw, str):
+        raise AllowedDomainsError("允许域名必须是字符串")
+    if any(unicodedata.category(ch) in {"Cc", "Cf"} for ch in raw):
+        raise AllowedDomainsError("允许域名不能包含控制字符")
+    item = raw.strip()
+    if item == "":
+        raise AllowedDomainsError("允许域名不能为空")
+    if len(item) > MAX_ALLOWED_DOMAIN_LENGTH:
+        raise AllowedDomainsError(f"单个允许域名不能超过 {MAX_ALLOWED_DOMAIN_LENGTH} 个字符")
+    if any(ch.isspace() for ch in item):
+        raise AllowedDomainsError("允许域名不能包含空白字符")
+    value = item if "://" in item else "https://" + item
+    try:
+        parsed = urlsplit(value)
+        hostname = parsed.hostname
+        parsed.port
+    except ValueError as error:
+        raise AllowedDomainsError(f"允许域名格式无效：{item[:80]}") from error
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not hostname:
+        raise AllowedDomainsError(f"允许域名仅支持 http:// 或 https://：{item[:80]}")
+    if parsed.username is not None or parsed.password is not None:
+        raise AllowedDomainsError("允许域名不能包含账号或密码")
+    if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+        raise AllowedDomainsError("允许域名只填写协议与域名（可含端口或 *. 通配），不要包含路径、查询或片段")
+    host = hostname.rstrip(".").lower()
+    wildcard = host.startswith("*.")
+    if wildcard:
+        host = host[2:]
+        if not host or ":" in host or "." not in host:
+            raise AllowedDomainsError("允许域名仅支持在开头使用 *. 通配一个子域，例如 https://*.example.com")
+    if not host or any(ch in host for ch in "*?"):
+        raise AllowedDomainsError("允许域名仅支持在开头使用 *. 通配一个子域，例如 https://*.example.com")
+    try:
+        ascii_host = _hostname_to_ascii(host)
+    except ValueError as error:
+        raise AllowedDomainsError(f"允许域名格式无效：{item[:80]}") from error
+    return f"{scheme}://{'*.' if wildcard else ''}{ascii_host}"
+
+
+def normalize_allowed_domains(raw: Any) -> tuple[str, ...]:
+    """Validate and deduplicate the user-managed allowed-domain list."""
+    if not isinstance(raw, (list, tuple)):
+        raise AllowedDomainsError("allowedDomains 必须是字符串数组")
+    if len(raw) > MAX_ALLOWED_DOMAIN_COUNT:
+        raise AllowedDomainsError(f"允许域名最多配置 {MAX_ALLOWED_DOMAIN_COUNT} 个")
+    normalized: list[str] = []
+    for entry in raw:
+        pattern = normalize_allowed_domain_pattern(entry)
+        if pattern not in normalized:
+            normalized.append(pattern)
+    return tuple(normalized)
+
+
 class TargetConfigError(RuntimeError):
     """Raised when config.local.json cannot be read or safely updated."""
 
@@ -168,7 +230,51 @@ def _read_saved_target_url(config_path: Path) -> str | None:
         return validate_target_url(raw_value)
     except ValueError as error:
         LOGGER.warning("本地配置 targetUrl 无效，已忽略：%s（%s）", path, error)
-        return None
+    return None
+
+
+def _read_saved_allowed_domains(config_path: Path) -> tuple[str, ...]:
+    """Read top-level allowedDomains; invalid entries or files never block startup."""
+    path = Path(config_path)
+    if not path.exists():
+        return ()
+    try:
+        raw = path.read_bytes()
+    except OSError as error:
+        LOGGER.warning("无法读取本地配置文件 %s，已忽略 allowedDomains：%s", path, error)
+        return ()
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as error:
+        LOGGER.warning("本地配置文件不是有效 UTF-8，已忽略 allowedDomains：%s（%s）", path, error)
+        return ()
+    try:
+        document = json.loads(text)
+    except json.JSONDecodeError as error:
+        LOGGER.warning("本地配置文件不是有效 JSON，已忽略 allowedDomains：%s（%s）", path, error)
+        return ()
+    if not isinstance(document, dict):
+        LOGGER.warning("本地配置文件顶层不是 JSON 对象，已忽略 allowedDomains：%s", path)
+        return ()
+    if "allowedDomains" not in document:
+        return ()
+    raw_value = document.get("allowedDomains")
+    if not isinstance(raw_value, list):
+        LOGGER.warning("本地配置 allowedDomains 必须是字符串数组，已忽略：%s", path)
+        return ()
+    normalized: list[str] = []
+    for index, entry in enumerate(raw_value):
+        try:
+            pattern = normalize_allowed_domain_pattern(entry)
+        except ValueError as error:
+            LOGGER.warning("本地配置 allowedDomains[%d] 无效，已忽略：%s（%s）", index, path, error)
+            continue
+        if pattern not in normalized:
+            normalized.append(pattern)
+    if len(normalized) > MAX_ALLOWED_DOMAIN_COUNT:
+        LOGGER.warning("本地配置 allowedDomains 超过 %d 个，已截断：%s", MAX_ALLOWED_DOMAIN_COUNT, path)
+        normalized = normalized[:MAX_ALLOWED_DOMAIN_COUNT]
+    return tuple(normalized)
 
 
 def _atomic_write_text(path: Path, text: str, *, encoding: str) -> None:
@@ -188,9 +294,15 @@ def _atomic_write_text(path: Path, text: str, *, encoding: str) -> None:
         raise
 
 
-def update_target_config(repo_root: Path, target_url: str) -> Path:
-    """Persist top-level targetUrl while preserving all other keys and any UTF-8 BOM."""
+def update_target_config(
+    repo_root: Path,
+    target_url: str,
+    *,
+    allowed_domains: tuple[str, ...] | None = None,
+) -> Path:
+    """Persist top-level targetUrl/allowedDomains, preserving other keys and any UTF-8 BOM."""
     value = validate_target_url(target_url)
+    allowed = normalize_allowed_domains(allowed_domains) if allowed_domains is not None else None
     path = Path(repo_root) / "config.local.json"
     document: dict[str, Any] = {}
     use_bom = False
@@ -212,6 +324,11 @@ def update_target_config(repo_root: Path, target_url: str) -> Path:
             raise TargetConfigError(f"现有配置文件顶层不是 JSON 对象：{path}")
         document = existing
     document["targetUrl"] = value
+    if allowed is not None:
+        if allowed:
+            document["allowedDomains"] = list(allowed)
+        else:
+            document.pop("allowedDomains", None)
     payload = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
     encoding = "utf-8-sig" if use_bom else "utf-8"
     try:
@@ -269,6 +386,7 @@ class Settings:
     max_browsers_explicit: bool = False
     headless: bool = True
     allowed_domains: tuple[str, ...] = DEFAULT_ALLOWED_DOMAINS
+    custom_allowed_domains: tuple[str, ...] = ()
     worker_timeout_seconds: float = 180.0
     standard_actions_file: Path | None = None
     target_url_source: str = "default"
@@ -318,7 +436,7 @@ class Settings:
         explicit_max = max_browsers is not None or (env_max is not None and env_max.strip() != "")
         if port < 0 or port > 65535:
             raise ValueError("port must be between 0 and 65535")
-        patterns = allowed_domains if allowed_domains is not None else _parse_allowed_domains(os.environ.get("TEST_ASSISTANT_ALLOWED_DOMAINS"))
+        base_patterns = allowed_domains if allowed_domains is not None else _parse_allowed_domains(os.environ.get("TEST_ASSISTANT_ALLOWED_DOMAINS"))
         if target_url is not None and not isinstance(target_url, str):
             raise ValueError("target-url 必须是字符串")
         env_target = os.environ.get("TEST_ASSISTANT_TARGET_URL")
@@ -336,7 +454,10 @@ class Settings:
             else:
                 chosen_target = DEFAULT_TARGET_URL
                 target_source = "default"
-        patterns = tuple(dict.fromkeys((*patterns, target_domain_pattern(chosen_target))))
+        extra_patterns = tuple(item for item in base_patterns if item not in DEFAULT_ALLOWED_DOMAINS)
+        saved_allowed = _read_saved_allowed_domains(repo / "config.local.json")
+        custom_allowed = tuple(dict.fromkeys((*extra_patterns, *saved_allowed)))
+        patterns = tuple(dict.fromkeys((*DEFAULT_ALLOWED_DOMAINS, *custom_allowed, target_domain_pattern(chosen_target))))
         raw_dwell = dwell if dwell is not None else os.environ.get("TEST_ASSISTANT_DWELL")
         raw_login = login if login is not None else os.environ.get("TEST_ASSISTANT_LOGIN")
         env_standard = (os.environ.get("TEST_ASSISTANT_STANDARD_ACTIONS_FILE") or "").strip()
@@ -364,6 +485,7 @@ class Settings:
             max_browsers_explicit=explicit_max,
             headless=headless,
             allowed_domains=tuple(patterns),
+            custom_allowed_domains=custom_allowed,
             standard_actions_file=standard_path,
             target_url_source=target_source,
         )

@@ -533,10 +533,45 @@
     if (/(^|\.)invalid$/i.test(host)) return "请输入真实可访问的目标系统地址，不能使用示例占位域名";
     return "";
   }
+  function allowedDomainsFromCatalog() {
+    const limits = state.catalog && state.catalog.limits;
+    const list = limits && Array.isArray(limits.allowedDomains) ? limits.allowedDomains : [];
+    return list.map((item) => String(item || "").trim()).filter(Boolean);
+  }
+  function normalizeAllowedDomainInputItem(item) {
+    const raw = String(item || "").trim();
+    if (!raw) return { value: "", error: "" };
+    if (raw.length > 512) return { value: "", error: "单个允许域名不能超过 512 个字符" };
+    if (/[\u0000-\u001f\u007f]/.test(raw)) return { value: "", error: "允许域名不能包含控制字符" };
+    if (/\s/.test(raw)) return { value: "", error: "允许域名不能包含空白字符" };
+    const value = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : "https://" + raw;
+    let parsed;
+    try { parsed = new URL(value); } catch (error) { return { value: "", error: "允许域名格式无效：" + raw.slice(0, 80) }; }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return { value: "", error: "允许域名仅支持 http:// 或 https://：" + raw.slice(0, 80) };
+    if (parsed.username || parsed.password) return { value: "", error: "允许域名不能包含账号或密码" };
+    if ((parsed.pathname && parsed.pathname !== "/") || parsed.search || parsed.hash) return { value: "", error: "允许域名只填写协议与域名（可含端口或 *. 通配），不要包含路径、查询或片段" };
+    let host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+    let wildcard = false;
+    if (host.startsWith("*.")) { wildcard = true; host = host.slice(2); }
+    if (!host || host.includes("*") || host.includes("?") || (wildcard && (!host.includes(".") || host.includes(":")))) return { value: "", error: "允许域名仅支持在开头使用 *. 通配一个子域，例如 https://*.example.com" };
+    return { value: parsed.protocol + "//" + (wildcard ? "*." : "") + host, error: "" };
+  }
+  function normalizeAllowedDomainsInput(raw) {
+    const items = String(raw || "").split(/[\n,，;；]+/).map((item) => item.trim()).filter(Boolean);
+    if (items.length > 64) return { values: [], error: "允许域名最多配置 64 个" };
+    const values = [];
+    for (const item of items) {
+      const normalized = normalizeAllowedDomainInputItem(item);
+      if (normalized.error) return { values: [], error: normalized.error };
+      if (!values.includes(normalized.value)) values.push(normalized.value);
+    }
+    return { values, error: "" };
+  }
+  function validateAllowedDomainsInput(raw) { return normalizeAllowedDomainsInput(raw).error; }
   function openTargetModal() {
     if (state.targetUi && state.targetUi.open) return;
     const raw = targetRawUrl();
-    state.targetUi = { open: true, value: targetIsConfigured(raw) ? raw : "", error: "", busy: false };
+    state.targetUi = { open: true, value: targetIsConfigured(raw) ? raw : "", allowedValue: allowedDomainsFromCatalog().join("\n"), error: "", allowedError: "", busy: false };
     state.modalReturnFocus = describeFocus(document.activeElement);
     state.focusRequest = "#target-url-input";
     render();
@@ -544,7 +579,7 @@
   function closeTargetModal() {
     const ui = state.targetUi;
     if (!ui || !ui.open || ui.busy) return;
-    ui.open = false; ui.error = "";
+    ui.open = false; ui.error = ""; ui.allowedError = "";
     state.focusRequest = state.modalReturnFocus || '[data-action="rc-open-target"]';
     state.modalReturnFocus = null;
     render();
@@ -554,19 +589,28 @@
     if (!ui || !ui.open || ui.busy) return;
     const value = String(ui.value || "").trim();
     const problem = validateTargetInput(value);
-    if (problem) { ui.error = problem; state.focusRequest = "#target-url-input"; render(); return; }
-    ui.busy = true; ui.error = ""; render();
+    const allowed = normalizeAllowedDomainsInput(ui.allowedValue);
+    ui.error = problem; ui.allowedError = allowed.error;
+    if (problem || allowed.error) { state.focusRequest = problem ? "#target-url-input" : "#allowed-domains-input"; render(); return; }
+    ui.busy = true; ui.error = ""; ui.allowedError = ""; render();
     try {
-      const result = await api("/api/settings/target", { method: "PUT", body: JSON.stringify({ targetUrl: value }) });
+      const result = await api("/api/settings/target", { method: "PUT", body: JSON.stringify({ targetUrl: value, allowedDomains: allowed.values }) });
       if (state.targetUi !== ui) return;
-      ui.busy = false; ui.open = false; ui.value = ""; ui.error = "";
-      if (state.catalog) { state.catalog.limits = state.catalog.limits || {}; state.catalog.limits.targetUrl = String((result && result.targetUrl) || value); }
+      ui.busy = false; ui.open = false; ui.value = ""; ui.allowedValue = ""; ui.error = ""; ui.allowedError = "";
+      if (state.catalog) {
+        state.catalog.limits = state.catalog.limits || {};
+        state.catalog.limits.targetUrl = String((result && result.targetUrl) || value);
+        state.catalog.limits.allowedDomains = Array.isArray(result && result.allowedDomains) ? result.allowedDomains.map((item) => String(item)) : allowed.values;
+      }
       state.focusRequest = state.modalReturnFocus || '[data-action="rc-open-target"]';
       state.modalReturnFocus = null;
-      render(); showToast("目标地址已保存，将用于后续新建会话", "ok");
+      render(); showToast("目标地址和允许域名已保存，将用于后续新建会话", "ok");
     } catch (error) {
-      ui.busy = false; ui.error = error.message || String(error);
-      state.focusRequest = "#target-url-input"; render(); showToast(ui.error, "error");
+      const message = error.message || String(error);
+      ui.busy = false;
+      if (error && error.code === "INVALID_ALLOWED_DOMAINS") { ui.allowedError = message; state.focusRequest = "#allowed-domains-input"; }
+      else { ui.error = message; state.focusRequest = "#target-url-input"; }
+      render(); showToast(message, "error");
     }
   }
 
@@ -2133,7 +2177,7 @@
       title = "正在下载 " + latest; subtitle = "来自官方 GitHub Releases · 可继续使用工作台或后台下载";
       rightChips = "";
       body = '<div class="update-progress-panel"><div class="update-progress-head"><span>正在从 GitHub Releases 下载更新包…</span><strong class="update-progress-pct">' + percent + '%</strong></div><div class="update-progress-track" role="progressbar" aria-label="下载进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + percent + '"><div class="update-progress-fill" style="width:' + percent + '%"></div></div><div class="update-progress-meta"><span>已下载 ' + esc(formatUpdateMB(received)) + ' / ' + esc(formatUpdateMB(total)) + ' MB</span><span>下载源 · GitHub Releases</span></div></div>' +
-        '<div class="update-info-box">' + dot("blue") + '<div><strong>可以继续工作</strong><div class="tiny soft">下载在后台进行，不会阻止启动、切换卡片或运行模拟。收起弹窗后可从 header 的“↓ 下载中 ' + percent + '%”再次查看进度；取消下载不会影响当前任务。</div></div></div>' + actionErrorHtml;
+        '<div class="update-info-box">' + dot("blue") + '<div><strong>可以继续工作</strong><div class="tiny soft">下载在后台进行，不会阻止启动、切换卡片或运行模拟。收起弹窗后可从 header 的“↓ 下载中 ' + percent + '%”再次查看进度；取消下载会保留已下载部分，再次下载可继续。</div></div></div>' + actionErrorHtml;
       footerLeft = "可后台进行 · 完成校验后再次确认重启";
       actions = '<button type="button" class="secondary-btn modal-btn" data-action="rc-update-cancel"' + (ui.busyAction ? " disabled" : "") + '>' + (ui.busyAction === "cancel" ? "正在取消…" : "取消下载") + '</button><button type="button" class="primary-btn modal-btn update-btn" data-action="rc-update-close"' + (ui.busyAction ? " disabled" : "") + '>后台下载</button>';
     } else if (st.phase === "verifying") {
@@ -2153,7 +2197,7 @@
       rightChips = chip("失败", "red");
       body = '<div class="update-error-box" role="alert">' + esc(err.message || "更新失败，请稍后重试") + '</div>' +
         (ui.installMessage && ui.installMessage !== err.message ? '<div class="update-error-box">' + esc(ui.installMessage) + '</div>' : "") + actionErrorHtml +
-        '<div class="update-note-line">' + dot("amber") + '<span>' + (retryable ? (context === "verify" ? "校验未通过，不会安装或重启应用；请重试下载。" : "下载未完成，不会安装或重启应用；请检查网络后重试下载。") : "安装未完成，当前版本可继续使用；请稍后重试。") + '</span></div>';
+        '<div class="update-note-line">' + dot("amber") + '<span>' + (retryable ? (context === "verify" ? "校验未通过，不会安装或重启应用；请重试下载。" : "下载未完成，不会安装或重启应用；请检查网络后重试，已下载的部分会自动续传。") : "安装未完成，当前版本可继续使用；请稍后重试。") + '</span></div>';
       footerLeft = retryable ? "不会自动安装 · 可继续当前工作" : "当前版本可继续使用";
       actions = retryable ? '<button type="button" class="secondary-btn modal-btn" data-action="rc-update-close"' + (ui.busyAction ? " disabled" : "") + '>稍后</button><button type="button" class="primary-btn modal-btn update-btn" data-action="rc-update-download"' + (ui.busyAction ? " disabled" : "") + '>' + (ui.busyAction === "download" ? "正在重试…" : "重试下载") + '</button>' : '<button type="button" class="secondary-btn modal-btn" data-action="rc-update-close"' + (ui.busyAction ? " disabled" : "") + '>稍后</button>';
     } else {
@@ -2162,7 +2206,7 @@
       body = '<div class="update-compare"><div class="update-versions"><div class="update-version-col"><span>当前版本</span><strong class="mono">' + esc(current) + '</strong></div><span class="update-version-arrow" aria-hidden="true">→</span><div class="update-version-col latest"><span>最新版本</span><strong class="mono">' + esc(latest) + '</strong></div></div><div class="update-published"><span>发布日期</span><strong>' + esc(formatUpdateDate(st.publishedAt)) + '</strong></div></div>' +
         '<div class="update-section"><div class="update-section-head"><span>更新内容</span>' + notesChip + '</div><div class="update-notes">' + notes.html + '</div></div>' +
         '<div class="update-package"><div class="update-package-title">安装包信息</div><div class="update-package-row"><span>安装包大小</span><strong>' + esc(formatUpdateSize(st.size)) + ' · Windows x64 · 稳定版</strong></div><div class="update-package-row"><span>下载来源</span><strong>GitHub Releases · github.com/Gliese581c/test-assistant/releases</strong></div></div>' +
-        '<div class="update-note-line">' + dot("green") + '<span>下载完成后会再次确认重启，不打断当前操作；下载可在后台进行，可正常使用工作台。</span></div>' + actionErrorHtml;
+        '<div class="update-note-line">' + dot("green") + '<span>下载完成后会再次确认重启，不打断当前操作；下载可在后台进行并支持断点续传，可正常使用工作台。</span></div>' + actionErrorHtml;
       footerLeft = "当前操作不会被打断 · 仅下载，不自动安装";
       actions = '<button type="button" class="secondary-btn modal-btn" data-action="rc-update-close"' + (ui.busyAction ? " disabled" : "") + '>稍后</button><button type="button" class="primary-btn modal-btn update-btn" data-action="rc-update-download"' + (ui.busyAction ? " disabled" : "") + '>' + (ui.busyAction === "download" ? "正在启动下载…" : "立即下载更新") + '</button>';
     }
@@ -2478,6 +2522,7 @@
     const configured = targetIsConfigured(raw);
     const href = configured && /^https?:\/\//i.test(raw) ? raw : "";
     const value = ui.value === undefined || ui.value === null ? "" : String(ui.value);
+    const allowedValue = ui.allowedValue === undefined || ui.allowedValue === null ? "" : String(ui.allowedValue);
     const current = configured
       ? '<strong class="target-current-value">' + esc(raw) + '</strong>' + (href ? '<a class="link-btn target-open-link" href="' + esc(href) + '" target="_blank" rel="noopener noreferrer">在新窗口打开 ↗</a>' : "")
       : '<span class="target-unset-text">尚未配置（当前为示例占位地址）</span>';
@@ -2491,6 +2536,11 @@
             '<input id="target-url-input" class="target-url-input" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="2048" placeholder="https://your-target-system.example.com/" value="' + esc(value) + '" data-target-url-input="true" aria-describedby="target-url-help target-url-error" aria-invalid="' + (ui.error ? "true" : "false") + '"' + (ui.busy ? " disabled" : "") + ' data-autofocus>' +
             '<div class="target-help" id="target-url-help">仅支持 http:// 或 https://，地址中不能包含账号密码；不能使用示例占位域名。</div>' +
             '<div class="target-error' + (ui.error ? "" : " hidden") + '" id="target-url-error" role="alert">' + esc(ui.error || "") + '</div>' +
+          '</div>' +
+          '<div class="target-field"><label class="target-label" for="allowed-domains-input">附加允许域名（可选）</label>' +
+            '<textarea id="allowed-domains-input" class="target-url-input target-domains-input" rows="3" spellcheck="false" autocomplete="off" autocapitalize="off" maxlength="32768" placeholder="https://api.example.com&#10;https://*.example.com" data-allowed-domains-input="true" aria-describedby="allowed-domains-help allowed-domains-error" aria-invalid="' + (ui.allowedError ? "true" : "false") + '"' + (ui.busy ? " disabled" : "") + '>' + esc(allowedValue) + '</textarea>' +
+            '<div class="target-help" id="allowed-domains-help">每行一个域名或匹配模式（可省略 https://，支持 *.example.com）；目标地址所在域会自动允许。登录、接口或静态资源在其他域名时请在此补充，端口不参与匹配。</div>' +
+            '<div class="target-error' + (ui.allowedError ? "" : " hidden") + '" id="allowed-domains-error" role="alert">' + esc(ui.allowedError || "") + '</div>' +
           '</div>' +
           '<div class="target-note">' + dot("blue") + '<span>保存后写入本机 <code>config.local.json</code>，并立即用于后续新建的浏览器会话；已有浏览器会话会关闭。存在运行中的任务时需先停止。</span></div>' +
         '</div>' +
@@ -3042,6 +3092,14 @@
     const target = event.target;
     if (target instanceof HTMLTextAreaElement) {
       if (target.id === "cfg-account-paste-input") state.cardConfigUi.accountPasteText = target.value;
+      else if (target.id === "allowed-domains-input" && state.targetUi && state.targetUi.open) {
+        state.targetUi.allowedValue = target.value;
+        if (state.targetUi.allowedError) {
+          state.targetUi.allowedError = ""; target.setAttribute("aria-invalid", "false");
+          const errorEl = typeof $ === "function" ? $("#allowed-domains-error") : null;
+          if (errorEl) { errorEl.textContent = ""; errorEl.classList.add("hidden"); }
+        }
+      }
       return;
     }
     if (!(target instanceof HTMLInputElement)) return;
@@ -3575,7 +3633,7 @@
     ensureCardConfigs: ensureCardConfigs, syncModuleAccountsIntoConfigs: syncModuleAccountsIntoConfigs,
     moduleDefs: moduleDefs, moduleDef: moduleDef, moduleLimits: moduleLimits, moduleTotals: moduleTotals, moduleMacroIds: moduleMacroIds, moduleReviewMacroIds: moduleReviewMacroIds, moduleGroups: moduleGroups,
     accountPool: accountPool, accountIdsPool: accountIdsPool, loadModuleAccounts: loadModuleAccounts, rawAccounts: rawAccounts, collectModuleAccounts: collectModuleAccounts, countModuleAccounts: countModuleAccounts,
-    targetIsConfigured: targetIsConfigured, validateTargetInput: validateTargetInput, openTargetModal: openTargetModal, closeTargetModal: closeTargetModal, saveTargetUrl: saveTargetUrl, renderTargetModal: renderTargetModal,
+    targetIsConfigured: targetIsConfigured, validateTargetInput: validateTargetInput, normalizeAllowedDomainsInput: normalizeAllowedDomainsInput, validateAllowedDomainsInput: validateAllowedDomainsInput, openTargetModal: openTargetModal, closeTargetModal: closeTargetModal, saveTargetUrl: saveTargetUrl, renderTargetModal: renderTargetModal,
     extractSampleModules: extractSampleModules, currentSampleModules: currentSampleModules, ensureDailySampleDetail: ensureDailySampleDetail, syncDraftWithSample: syncDraftWithSample,
     normalizeModules: normalizeModules, orderedDraftEntries: orderedDraftEntries,
     buildResidentRequest: buildResidentRequest, launchResident: launchResident, requestStartResident: requestStartResident, launchRun: launchRunV4,

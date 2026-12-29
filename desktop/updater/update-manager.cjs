@@ -172,7 +172,7 @@ class UpdateManager {
       for (const entry of entries) {
         const child = path.join(dir, entry.name);
         if (entry.isDirectory()) { walk(child); continue; }
-        if (entry.name.endsWith('.partial') || entry.name.endsWith('.tmp')) {
+        if (entry.name.endsWith('.tmp')) {
           try { this.fs.unlinkSync(child); this.logState('removed stale temporary file'); } catch (error) { if (error.code !== 'ENOENT') this.log('updater: cleanup failed code=' + String(error.code || 'unknown')); }
         }
       }
@@ -370,9 +370,15 @@ class UpdateManager {
     this.state.phase = 'downloading';
     this.state.error = null;
     this.state.installBlockedReason = null;
-    this.state.progress = { received: 0, total: manifest.size, percent: 0 };
+    let resumeFrom = 0;
+    try {
+      const paths = resolveAssetPaths(this.updatesRoot, manifest.version, manifest.assetName);
+      resumeFrom = this.partialBytesSync(paths, manifest.size);
+    } catch { resumeFrom = 0; }
+    const resumePercent = manifest.size > 0 ? Math.min(100, Math.round((resumeFrom / manifest.size) * 1000) / 10) : 0;
+    this.state.progress = { received: resumeFrom, total: manifest.size, percent: resumePercent };
     this.emit();
-    this.logState('download started version=' + manifest.version + ' size=' + String(manifest.size));
+    this.logState('download started version=' + manifest.version + ' size=' + String(manifest.size) + (resumeFrom > 0 ? ' resumeFrom=' + String(resumeFrom) : ''));
     const task = this.runDownload(manifest, controller);
     this.downloadPromise = task;
     task.finally(() => { if (this.downloadPromise === task) { this.downloadPromise = null; this.abortController = null; } }).catch(() => undefined);
@@ -396,10 +402,25 @@ class UpdateManager {
     if (Number.isFinite(available) && available < requiredBytes + this.freeSpaceMarginBytes) throw Object.assign(new Error('not enough disk space'), { code: 'INSUFFICIENT_DISK' });
   }
 
-  async writeChunk(handle, chunk) {
+  partialBytesSync(paths, expectedBytes) {
+    try {
+      if (typeof this.fs.statSync !== 'function') return 0;
+      const stat = this.fs.statSync(paths.partialPath);
+      return stat.isFile() && stat.size > 0 && stat.size <= expectedBytes ? stat.size : 0;
+    } catch { return 0; }
+  }
+
+  async partialBytes(paths, expectedBytes) {
+    try {
+      const stat = await this.fs.promises.stat(paths.partialPath);
+      return stat.isFile() && stat.size > 0 && stat.size <= expectedBytes ? stat.size : 0;
+    } catch { return 0; }
+  }
+
+  async writeChunk(handle, chunk, position) {
     let offset = 0;
     while (offset < chunk.length) {
-      const result = await handle.write(chunk, offset, chunk.length - offset, null);
+      const result = await handle.write(chunk, offset, chunk.length - offset, position + offset);
       if (!result || !(result.bytesWritten > 0)) throw Object.assign(new Error('short write'), { code: 'DOWNLOAD_WRITE_FAILED' });
       offset += result.bytesWritten;
     }
@@ -408,17 +429,18 @@ class UpdateManager {
   async runDownload(manifest, controller) {
     let paths;
     let handle = null;
-    let hash;
     let received = 0;
     let lastProgressAt = 0;
+    let rangeStart = 0;
     try {
       paths = resolveAssetPaths(this.updatesRoot, manifest.version, manifest.assetName);
       await this.fs.promises.mkdir(paths.dir, { recursive: true });
-      await this.ensureFreeSpace(paths.dir, manifest.size);
-      await this.fs.promises.rm(paths.partialPath, { force: true });
       await this.fs.promises.rm(paths.finalPath, { force: true });
-      handle = await this.fs.promises.open(paths.partialPath, 'wx');
-      hash = crypto.createHash('sha256');
+      const existing = await this.partialBytes(paths, manifest.size);
+      if (existing === 0) await this.fs.promises.rm(paths.partialPath, { force: true });
+      received = existing;
+      rangeStart = existing;
+      await this.ensureFreeSpace(paths.dir, Math.max(0, manifest.size - existing));
       const emitProgress = (force) => {
         const current = this.now();
         if (!force && current - lastProgressAt < this.progressIntervalMs) return;
@@ -427,37 +449,66 @@ class UpdateManager {
         this.state.progress = { received, total: manifest.size, percent };
         this.emit();
       };
-      const response = await this.transport.download(manifest.downloadUrl, {
-        headers: this.assetHeaders(),
-        signal: controller.signal,
-        timeoutMs: this.downloadHeadersTimeoutMs,
-        idleTimeoutMs: this.downloadIdleTimeoutMs,
-        maxBytes: manifest.size,
-        expectedBytes: manifest.size,
-        onChunk: async (chunk) => {
-          if (this.cancelRequested) throw abortError();
-          await this.writeChunk(handle, chunk);
-          hash.update(chunk);
-          received += chunk.length;
-          emitProgress(false);
-        },
-      });
-      if (this.cancelRequested) throw abortError();
-      if (response.statusCode !== 200) throw Object.assign(new Error('asset HTTP error'), { code: 'DOWNLOAD_FAILED', statusCode: response.statusCode });
-      emitProgress(true);
-      await handle.sync();
-      await handle.close();
-      handle = null;
+      if (received !== manifest.size) {
+        handle = await this.fs.promises.open(paths.partialPath, existing > 0 ? 'r+' : 'w+');
+        const headers = this.assetHeaders();
+        if (rangeStart > 0) headers.Range = 'bytes=' + String(rangeStart) + '-';
+        const onResponse = async (response) => {
+          const statusCode = response && Number(response.statusCode);
+          if (statusCode === 200 && rangeStart > 0) {
+            await handle.truncate(0);
+            received = 0;
+            emitProgress(true);
+            return;
+          }
+          if (statusCode === 206) {
+            const rawHeader = response.headers ? response.headers['content-range'] : undefined;
+            const contentRange = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
+            if (typeof contentRange === 'string' && contentRange.trim() !== '') {
+              const match = /^bytes (\d+)-(\d+)\/(\d+|\*)$/.exec(contentRange.trim());
+              if (!match || Number(match[1]) !== rangeStart || (match[3] !== '*' && Number(match[3]) !== manifest.size)) {
+                throw Object.assign(new Error('unexpected content range'), { code: 'RANGE_MISMATCH' });
+              }
+            }
+            return;
+          }
+          if (statusCode !== 200) throw Object.assign(new Error('unexpected download status'), { code: 'DOWNLOAD_FAILED' });
+        };
+        const response = await this.transport.download(manifest.downloadUrl, {
+          headers,
+          signal: controller.signal,
+          timeoutMs: this.downloadHeadersTimeoutMs,
+          idleTimeoutMs: this.downloadIdleTimeoutMs,
+          maxBytes: manifest.size,
+          expectedBytes: manifest.size,
+          rangeStart,
+          onResponse,
+          onChunk: async (chunk) => {
+            if (this.cancelRequested) throw abortError();
+            if (received + chunk.length > manifest.size) throw Object.assign(new Error('download exceeds expected size'), { code: 'RESPONSE_TOO_LARGE' });
+            await this.writeChunk(handle, chunk, received);
+            received += chunk.length;
+            emitProgress(false);
+          },
+        });
+        if (this.cancelRequested) throw abortError();
+        if (response.statusCode !== 200 && response.statusCode !== 206) {
+          const error = Object.assign(new Error('asset HTTP error'), { code: 'DOWNLOAD_FAILED', statusCode: response.statusCode });
+          if (response.statusCode === 416) error.discardPartial = true;
+          throw error;
+        }
+        emitProgress(true);
+        await handle.truncate(received);
+        await handle.sync();
+        await handle.close();
+        handle = null;
+      }
       this.state.phase = 'verifying';
-      this.state.progress = { received, total: manifest.size, percent: 100 };
+      this.state.progress = { received, total: manifest.size, percent: manifest.size > 0 ? Math.min(100, Math.round((received / manifest.size) * 1000) / 10) : 0 };
       this.emit();
       this.logState('download transfer complete bytes=' + String(received) + ' verifying');
       if (received !== manifest.size) throw new VerifyFailure('SIZE_MISMATCH', 'Downloaded size mismatch');
-      const stat = await this.fs.promises.stat(paths.partialPath);
-      if (!stat.isFile() || stat.size !== manifest.size) throw new VerifyFailure('SIZE_MISMATCH', 'File size mismatch');
-      let actual;
-      try { actual = hash.digest(); } catch { throw new VerifyFailure('HASH_MISMATCH', 'Digest unavailable'); }
-      if (!sha256Matches(actual, manifest.sha256)) throw new VerifyFailure('HASH_MISMATCH', 'SHA-256 mismatch');
+      await this.verifyReadyFile(paths.partialPath, manifest);
       if (this.cancelRequested) throw abortError();
       await this.fs.promises.rename(paths.partialPath, paths.finalPath);
       if (this.cancelRequested) throw abortError();
@@ -470,8 +521,12 @@ class UpdateManager {
       await this.refreshBusy();
     } catch (error) {
       if (handle !== null) { try { await handle.close(); } catch {} handle = null; }
-      if (paths !== undefined) { try { await this.fs.promises.rm(paths.partialPath, { force: true }); } catch (cleanupError) { this.log('updater: partial cleanup failed code=' + String(cleanupError && cleanupError.code || 'unknown')); } }
-      if (this.cancelRequested || (error && error.name === 'AbortError')) {
+      const code = error && error.code;
+      const cancelled = this.cancelRequested || (error && error.name === 'AbortError');
+      const verifyFailure = error instanceof VerifyFailure || code === 'SIZE_MISMATCH' || code === 'RESPONSE_TOO_LARGE' || code === 'HASH_MISMATCH';
+      const discardPartial = verifyFailure || code === 'RANGE_MISMATCH' || Boolean(error && error.discardPartial) || received === 0;
+      if (paths !== undefined && discardPartial) { try { await this.fs.promises.rm(paths.partialPath, { force: true }); } catch (cleanupError) { this.log('updater: partial cleanup failed code=' + String(cleanupError && cleanupError.code || 'unknown')); } }
+      if (cancelled) {
         if (['downloading', 'verifying'].includes(this.state.phase)) {
           this.state.phase = 'available';
           this.state.progress = null;
@@ -479,11 +534,10 @@ class UpdateManager {
           this.state.installBlockedReason = null;
           this.emit();
         }
-        this.logState('download cancelled');
+        this.logState(received > 0 ? 'download cancelled partialKept=' + String(received) : 'download cancelled');
         return;
       }
-      const code = error && error.code;
-      if (error instanceof VerifyFailure || code === 'SIZE_MISMATCH' || code === 'RESPONSE_TOO_LARGE' || code === 'HASH_MISMATCH') {
+      if (verifyFailure) {
         const verifyCode = error instanceof VerifyFailure ? error.code : 'SIZE_MISMATCH';
         this.state.phase = 'error';
         this.state.progress = null;
@@ -499,7 +553,7 @@ class UpdateManager {
       this.state.installBlockedReason = null;
       this.state.error = { code: mapped.code, message: mapped.message, context: 'download', retryable: mapped.retryable };
       this.emit();
-      this.logState('download failed code=' + mapped.code);
+      this.logState('download failed code=' + mapped.code + (received > 0 ? ' partialKept=' + String(received) : ''));
     }
   }
 

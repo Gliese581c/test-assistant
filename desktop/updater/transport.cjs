@@ -183,12 +183,26 @@ function createTransport(options = {}) {
         discardResponse(res, req);
         return { statusCode, headers: res.headers ?? {}, bytes: 0, body: Buffer.alloc(0) };
       }
+      const responseHeaders = res.headers ?? {};
+      if (mode === 'download' && typeof requestOptions.onResponse === 'function') {
+        try {
+          await requestOptions.onResponse({ statusCode, headers: responseHeaders });
+        } catch (error) {
+          discardResponse(res, req);
+          throw error;
+        }
+      }
+      let expectedBytes = mode === 'download' ? requestOptions.expectedBytes : undefined;
+      if (mode === 'download' && statusCode === 206 && expectedBytes !== undefined && expectedBytes !== null) {
+        const rangeStart = Number.isInteger(requestOptions.rangeStart) && requestOptions.rangeStart > 0 ? requestOptions.rangeStart : 0;
+        if (rangeStart > 0) expectedBytes = expectedBytes - rangeStart;
+      }
       const maxBytes = mode === 'buffer' ? (requestOptions.maxBytes ?? DEFAULT_MAX_RESPONSE_BYTES) : (requestOptions.maxBytes ?? DEFAULT_MAX_RESPONSE_BYTES);
       const common = {
         signal: requestOptions.signal,
         idleTimeoutMs: requestOptions.idleTimeoutMs,
         maxBytes,
-        expectedBytes: mode === 'download' ? requestOptions.expectedBytes : undefined,
+        expectedBytes,
       };
       if (mode === 'buffer') {
         const chunks = [];
@@ -202,7 +216,7 @@ function createTransport(options = {}) {
         return { statusCode, headers: res.headers ?? {}, bytes: total, body: Buffer.concat(chunks, size) };
       }
       const total = await consume(res, req, { ...common, onChunk: requestOptions.onChunk });
-      return { statusCode, headers: res.headers ?? {}, bytes: total };
+      return { statusCode, headers: responseHeaders, bytes: total };
     }
   }
 

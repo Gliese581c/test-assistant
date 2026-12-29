@@ -122,7 +122,11 @@ async function api(path, options = {}) {
   });
   let data = null;
   try { data = await response.json(); } catch (error) { data = null; }
-  if (!response.ok) throw new Error(data && data.error && data.error.message ? data.error.message : "请求失败（" + response.status + "）");
+  if (!response.ok) {
+    const error = new Error(data && data.error && data.error.message ? data.error.message : "请求失败（" + response.status + "）");
+    if (data && data.error) { error.code = data.error.code; error.status = response.status; }
+    throw error;
+  }
   return data;
 }
 

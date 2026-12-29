@@ -13,7 +13,7 @@ pnpm install
 pnpm start
 ```
 
-默认 `http://127.0.0.1:8765`；数据在 `.test-assistant/`（已忽略）：`operations.sqlite`、`accounts.local.tsv`、`runtime.local.json`、`artifacts/`。参数：`--port`、`--data-dir`、`--max-browsers`（默认 2，1–64）、`--target-url`（默认 目标系统）、`--allowed-domains`、`--accounts`、`--dwell`、`--login`、`--headed`。标准动作库可用 `TEST_ASSISTANT_STANDARD_ACTIONS_FILE` 指定，默认读父目录 `local-data/action-library.json`；画像不读文件，启动时随机分配。目标地址可在页头配置，保存到 `config.local.json` 的 `targetUrl`；显式参数/环境变量优先。
+默认 `http://127.0.0.1:8765`；数据在 `.test-assistant/`（已忽略）：`operations.sqlite`、`accounts.local.tsv`、`runtime.local.json`、`artifacts/`。参数：`--port`、`--data-dir`、`--max-browsers`（默认 2，1–64）、`--target-url`（默认 目标系统）、`--allowed-domains`、`--accounts`、`--dwell`、`--login`、`--headed`。标准动作库可用 `TEST_ASSISTANT_STANDARD_ACTIONS_FILE` 指定，默认读父目录 `local-data/action-library.json`；画像不读文件，启动时随机分配。目标地址与允许域名可在页头配置并保存到 `config.local.json`，显式参数/环境变量优先。
 
 ## 1. 账号与登录
 

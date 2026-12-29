@@ -124,14 +124,14 @@ def test_target_settings_api_updates_services_catalog_diagnostics_accounts_and_s
         new_target = "https://new.example.test/console?x=1#y"
         status, updated = json_request(base, "PUT", "/api/settings/target", {"targetUrl": new_target})
         assert status == 200
-        assert updated == {"targetUrl": new_target, "loginEnabled": False}
+        assert updated == {"targetUrl": new_target, "allowedDomains": [], "loginEnabled": False}
         assert app.settings.target_url == new_target
         assert app.settings.target_url_source == "runtime"
         assert app.runner.settings is app.settings
         assert app.simulations.settings is app.settings
         assert app.residents.simulations.settings is app.settings
         assert "https://new.example.test" in app.settings.allowed_domains
-        assert "https://old.example.test" in app.settings.allowed_domains
+        assert "https://old.example.test" not in app.settings.allowed_domains
         assert app.runner.list_sessions() == []
         assert any(method == "session.close" and params.get("sessionId") == old_session_id for method, params in app.worker.calls)
         assert app.worker.sessions == {}
@@ -153,7 +153,7 @@ def test_target_settings_api_updates_services_catalog_diagnostics_accounts_and_s
         assert reopened["sessionId"] != old_session_id
         new_open = app.worker.open_params()[-1]
         assert "https://new.example.test" in new_open["policy"]["allowedDomains"]
-        assert "https://old.example.test" in new_open["policy"]["allowedDomains"]
+        assert "https://old.example.test" not in new_open["policy"]["allowedDomains"]
 
         restarted = Settings.create(
             repo_root=tmp_path / "repo", data_dir=tmp_path / "restart-data", port=0, dwell="off", login="off",
@@ -171,7 +171,7 @@ def test_target_settings_api_reports_login_enabled(tmp_path: Path, monkeypatch: 
     try:
         status, updated = json_request(base, "PUT", "/api/settings/target", {"targetUrl": "https://login.example.test/app"})
         assert status == 200
-        assert updated == {"targetUrl": "https://login.example.test/app", "loginEnabled": True}
+        assert updated == {"targetUrl": "https://login.example.test/app", "allowedDomains": [], "loginEnabled": True}
     finally:
         stop_server(server, app)
 
@@ -293,5 +293,103 @@ def test_target_settings_api_initial_settings_still_default_without_saved_target
         assert app.settings.target_url == DEFAULT_TARGET_URL
         status, catalog = json_request(base, "GET", "/api/sim/catalog")
         assert status == 200 and catalog["limits"]["targetUrl"] == DEFAULT_TARGET_URL
+    finally:
+        stop_server(server, app)
+
+
+def test_allowed_domains_api_normalizes_persists_applies_and_can_be_cleared(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = {"targetUrl": "https://old.example.test/app", "custom": {"keep": True}}
+    server, app = start_server(tmp_path, monkeypatch, config=config, target_url=None)
+    base = app.base_url
+    config_path = tmp_path / "repo" / "config.local.json"
+    try:
+        app.runner.add_account(Account(user_id="alice", role="操作员"))
+        old_session = app.runner.open_session("alice")
+        old_session_id = old_session["sessionId"]
+        requested = ["gateway.example.test", "https://*.example.test", "https://gateway.example.test"]
+        expected = ["https://gateway.example.test", "https://*.example.test"]
+        new_target = "https://new.example.test/app"
+        status, updated = json_request(base, "PUT", "/api/settings/target", {"targetUrl": new_target, "allowedDomains": requested})
+        assert status == 200
+        assert updated == {"targetUrl": new_target, "allowedDomains": expected, "loginEnabled": False}
+        assert app.settings.custom_allowed_domains == tuple(expected)
+        assert tuple(expected) == app.settings.custom_allowed_domains
+        for pattern in [*expected, "https://new.example.test"]:
+            assert pattern in app.settings.allowed_domains
+        assert "https://old.example.test" not in app.settings.allowed_domains
+        saved = json.loads(config_path.read_text(encoding="utf-8"))
+        assert saved["targetUrl"] == new_target
+        assert saved["allowedDomains"] == expected
+        assert saved["custom"] == {"keep": True}
+        assert any(method == "session.close" and params.get("sessionId") == old_session_id for method, params in app.worker.calls)
+        reopened = app.runner.open_session("alice")
+        assert reopened["sessionId"] != old_session_id
+        new_open = app.worker.open_params()[-1]
+        for pattern in expected:
+            assert pattern in new_open["policy"]["allowedDomains"]
+
+        status, catalog = json_request(base, "GET", "/api/sim/catalog")
+        assert status == 200 and catalog["limits"]["allowedDomains"] == expected
+        status, accounts = json_request(base, "GET", "/api/accounts")
+        assert status == 200 and accounts["allowedDomains"] == expected
+        status, diagnostics = json_request(base, "GET", "/api/diagnostics")
+        assert status == 200 and diagnostics["allowedDomains"] == expected
+
+        restarted = Settings.create(
+            repo_root=tmp_path / "repo", data_dir=tmp_path / "restart-extra", port=0, dwell="off", login="off",
+        )
+        assert restarted.custom_allowed_domains == tuple(expected)
+        assert restarted.target_url == new_target
+        for pattern in [*expected, "https://new.example.test"]:
+            assert pattern in restarted.allowed_domains
+
+        # Updating only targetUrl keeps the saved manual allowlist.
+        next_target = "https://next.example.test/app"
+        status, updated = json_request(base, "PUT", "/api/settings/target", {"targetUrl": next_target})
+        assert status == 200
+        assert updated == {"targetUrl": next_target, "allowedDomains": expected, "loginEnabled": False}
+        saved = json.loads(config_path.read_text(encoding="utf-8"))
+        assert saved["targetUrl"] == next_target and saved["allowedDomains"] == expected
+        for pattern in [*expected, "https://next.example.test"]:
+            assert pattern in app.settings.allowed_domains
+        assert "https://new.example.test" not in app.settings.allowed_domains
+
+        # Clearing the list removes saved extras while keeping the target origin.
+        status, updated = json_request(base, "PUT", "/api/settings/target", {"targetUrl": next_target, "allowedDomains": []})
+        assert status == 200
+        assert updated == {"targetUrl": next_target, "allowedDomains": [], "loginEnabled": False}
+        saved = json.loads(config_path.read_text(encoding="utf-8"))
+        assert "allowedDomains" not in saved
+        assert app.settings.custom_allowed_domains == ()
+        for pattern in expected:
+            assert pattern not in app.settings.allowed_domains
+        assert "https://next.example.test" in app.settings.allowed_domains
+    finally:
+        stop_server(server, app)
+
+
+def test_target_settings_api_rejects_invalid_allowed_domains_without_touching_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = {"targetUrl": "https://old.example.test/app"}
+    server, app = start_server(tmp_path, monkeypatch, config=config, target_url=None)
+    base = app.base_url
+    config_path = tmp_path / "repo" / "config.local.json"
+    original = config_path.read_bytes()
+    try:
+        bad_values = (
+            ["ftp://bad.example.test"],
+            ["https://user:pass@bad.example.test"],
+            ["https://bad.example.test/path"],
+            ["*"],
+            ["https://*.test"],
+            [123],
+            "https://bad.example.test",
+        )
+        for value in bad_values:
+            status, body = json_request(base, "PUT", "/api/settings/target", {"targetUrl": "https://new.example.test/app", "allowedDomains": value})
+            assert status == 400, value
+            assert body["error"]["code"] == "INVALID_ALLOWED_DOMAINS", value
+        assert config_path.read_bytes() == original
+        assert app.settings.target_url == "https://old.example.test/app"
+        assert app.settings.custom_allowed_domains == ()
     finally:
         stop_server(server, app)

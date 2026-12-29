@@ -21,7 +21,15 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from . import __version__
 from .accounts import Account, load_accounts_file, match_accounts_identifiers, parse_accounts, parse_accounts_bytes, parse_identifier_rows_bytes, parse_identifier_rows_text, save_accounts_file
 from .action_assets import ActionAssetError, ActionAssetsService, MAX_UPLOAD_BYTES
-from .config import Settings, target_domain_pattern, update_target_config, validate_target_url
+from .config import (
+    DEFAULT_ALLOWED_DOMAINS,
+    AllowedDomainsError,
+    Settings,
+    normalize_allowed_domains,
+    target_domain_pattern,
+    update_target_config,
+    validate_target_url,
+)
 from .llm import LlmConfigError, LlmError, public_llm_config, test_llm_config, update_llm_config
 from .planner import load_planner_config
 from .atomic_actions import public_atomic_action
@@ -212,6 +220,7 @@ class Application:
         return {
             "version": __version__, "time": now_iso(), "platform": sys.platform, "platformRelease": platform.release(),
             "machine": platform.machine(), "python": platform.python_version(), "targetUrl": self.settings.target_url,
+            "allowedDomains": list(self.settings.custom_allowed_domains),
             "dataDir": str(self.settings.data_dir), "accountsCount": len(self.runner.accounts_private()),
             "maxBrowsers": self.runner.max_browsers, "headless": self.settings.headless, "loginEnabled": self.settings.login is not None,
             "worker": worker_view, "browser": browser_view, "browserError": browser_error, "browserHint": browser_hint,
@@ -277,18 +286,23 @@ class Application:
         if not isinstance(payload, dict):
             raise ValueError("请求体必须是 JSON 对象")
         value = validate_target_url(payload.get("targetUrl"))
+        allowed: tuple[str, ...] | None = None
+        if "allowedDomains" in payload:
+            allowed = normalize_allowed_domains(payload.get("allowedDomains"))
         with self._config_file_lock:
             blockers = self._active_target_blockers()
             if blockers:
                 names = "、".join(dict.fromkeys(blockers))[:200]
                 raise RuntimeError("存在运行中的任务，暂时不能修改目标地址：" + names)
-            update_target_config(self.settings.repo_root, value)
+            update_target_config(self.settings.repo_root, value, allowed_domains=allowed)
             previous = self.settings
-            patterns = tuple(dict.fromkeys((*previous.allowed_domains, target_domain_pattern(value))))
+            custom = allowed if allowed is not None else previous.custom_allowed_domains
+            patterns = tuple(dict.fromkeys((*DEFAULT_ALLOWED_DOMAINS, *custom, target_domain_pattern(value))))
             updated = replace(
                 previous,
                 target_url=value,
                 allowed_domains=patterns,
+                custom_allowed_domains=custom,
                 target_url_source="runtime",
             )
             self.settings = updated
@@ -304,7 +318,7 @@ class Application:
                 LOGGER.error("browser sessions still open after target update: %s", len(remaining))
                 raise RuntimeError("目标地址已保存，但仍有浏览器会话未能关闭，请稍后重试")
             LOGGER.info("target url updated and existing browser sessions closed")
-            return {"targetUrl": updated.target_url, "loginEnabled": updated.login is not None}
+            return {"targetUrl": updated.target_url, "allowedDomains": list(updated.custom_allowed_domains), "loginEnabled": updated.login is not None}
 
     def test_llm_connection(self) -> dict[str, Any]:
         return test_llm_config(load_planner_config(self.settings.repo_root))
@@ -315,6 +329,7 @@ class Application:
             "accounts": accounts,
             "sessions": self.runner.list_sessions(),
             "targetUrl": self.settings.target_url,
+            "allowedDomains": list(self.settings.custom_allowed_domains),
             "llm": self.llm_public(),
             "dwell": self.settings.dwell,
             "maxBrowsers": self.runner.max_browsers,
@@ -1008,6 +1023,8 @@ class RequestHandler(BaseHTTPRequestHandler):
             body = self._read_json()
             try:
                 updated = self.app.update_target_url(body)
+            except AllowedDomainsError as error:
+                raise ApiError(400, "INVALID_ALLOWED_DOMAINS", str(error)) from error
             except ValueError as error:
                 raise ApiError(400, "INVALID_TARGET_URL", str(error)) from error
             except RuntimeError as error:

@@ -26,4 +26,4 @@ export {
 } from './policy/domain.ts';
 
 /** Version of the embedded kernel API, not the upstream browser-use version. */
-export const BROWSER_CORE_VERSION = '0.3.0' as const;
+export const BROWSER_CORE_VERSION = '0.4.0' as const;

@@ -13,9 +13,9 @@
 | --- | --- |
 | `desktop/updater/semver.cjs` | 严格 stable tag/version 解析、数值比较。 |
 | `desktop/updater/release.cjs` | releases/latest 校验、精确选择 `TestAssistant-Setup-<version>.exe` 与 `SHA256SUMS.txt`、严格 checksum 解析、受控下载路径。 |
-| `desktop/updater/transport.cjs` | 仅 HTTPS（生产 Node `https` 默认证书校验）；域名白名单、最多 5 次重定向、响应头超时、数据空闲超时、最大响应/下载字节数、AbortSignal；重定向剥离凭据类头。测试可注入 request/allowHttp/allowlist。 |
+| `desktop/updater/transport.cjs` | 仅 HTTPS（生产 Node `https` 默认证书校验）；域名白名单、最多 5 次重定向、响应头超时、数据空闲超时、最大响应/下载字节数、AbortSignal、下载 Range/206 响应与 onResponse 回调；206 按剩余长度校验 Content-Length；重定向剥离凭据类头。测试可注入 request/allowHttp/allowlist。 |
 | `desktop/updater/readiness.cjs` | 只读 GET `/api/resident/active`、`/api/sim/runs?limit=100`、`/api/runs?limit=200`、`/api/health`；有 resident/queued-running-paused-stopping run 或 worker pool active/waiting>0 即 busy；接口错误/超时 fail-closed。 |
-| `desktop/updater/update-manager.cjs` | 状态机、检查、流式下载/校验、取消/清理、IPC 授权后的业务逻辑、安装闸门与 wrapper spawn。 |
+| `desktop/updater/update-manager.cjs` | 状态机、检查、流式下载/断点续传/校验、取消/清理、IPC 授权后的业务逻辑、安装闸门与 wrapper spawn。 |
 | `desktop/updater/ipc-security.cjs` | 仅 mainWindow.webContents 且 senderFrame.url 与当前 backendUrl 同源的调用被接受。 |
 | `desktop/updater/channels.cjs`、`desktop/preload-updater.cjs` | 固定 IPC 通道白名单；contextIsolation/sandbox 不变；渲染层只能读状态、检查、下载、取消、传可选安装确认布尔。 |
 | `desktop/installer_wrapper.py` | 普通安装保持原样；更新模式等待旧 Electron PID、运行内层静默安装、验证注册表/启动程序、干净环境重启或失败提示。 |
@@ -40,7 +40,7 @@
 ```
 
 - `up-to-date` 时 `latestVersion` 为远端解析版本（等于或低于当前），`assetName/size` 为 null。检查失败/检查中清理发布字段；下载/安装错误保留已验证的发布展示字段与内部 manifest。
-- `downloading`：`progress` 初始 0，约 150ms 节流进度；传输结束进入 `verifying`（progress 100），大小和 SHA-256 都通过并原子改名后才进入 `ready`（progress null）。
+- `downloading`：`progress` 初始为已保留的 `.partial` 字节数（新下载为 0），约 150ms 节流进度；传输结束进入 `verifying`（progress 100），大小和 SHA-256 都通过并原子改名后才进入 `ready`（progress null）。
 - `ready` 时 `getState()` 会刷新后端忙闲；下载完成进入 ready 前也检查 busy。忙时 `installBlockedReason={code:'BUSY',message:'请先停止运行中的任务'}`；无法确认后端状态时为 `READINESS_UNAVAILABLE`。忙不会改变 `phase='ready'`，也不会自动停止任务。
 
 ## preload API
@@ -49,15 +49,15 @@
 
 - `check()` 返回最终（或若正在 ready/downloading 则原状态）状态。
 - `startDownload()` 启动后台下载并立即返回 `downloading` 状态；进度/完成/失败通过 `onState` 广播，也可稍后 `getState()`。
-- `cancelDownload()` 中止请求并等待清理完成后返回 `available`；失败/校验失败后可用 `startDownload()` 重试（内部 manifest 仍在时）。
+- `cancelDownload()` 中止请求，保留已下载的 `.partial`，等待请求收尾后返回 `available`；失败/校验失败后可用 `startDownload()` 重试（内部 manifest 仍在时），存在 partial 时从已保留字节用 Range 续传。
 
 ## 检查/下载/校验行为
 
 - Release API 使用 `Accept: application/vnd.github+json`、`X-GitHub-Api-Version: 2022-11-28`、`User-Agent: test-assistant-desktop/<version>`；资产用 `Accept: application/octet-stream`。不输出响应头、下载签名 query 或任何凭据。
 - 404：`SOURCE_NOT_FOUND`，消息“检查失败：未找到更新源（仓库可能尚未公开或暂无 Release）”；绝不当作已是最新。403/429、超时、网络失败、非法 JSON/release/checksum、缺少/歧义资产各有明确简单中文错误。
 - 资产下载 URL 由数值 asset id 构造为 GitHub API 资产地址，不直接用 release 中任意 URL 拼路径；重定向仅允许 GitHub API/下载/对象存储白名单域名。最终文件固定 `userData/updates/<version>/TestAssistant-Setup-<version>.exe`，临时 `.partial` 同目录；拒绝路径穿越/非精确文件名。
-- 下载前 `statfs` 检查可用空间 > 包大小 + 64 MiB 余量（失败/不足报磁盘错误）；流式写入 `.partial` 并同步更新 SHA-256；核对已接收字节、文件大小、Content-Length（若有）、期望 hash `timingSafeEqual` 后才 `rename`。任何失败/取消删除 `.partial`，不把未校验文件放入最终名、不执行。
-- 启动清理 `userData/updates` 下所有 `*.partial`/`*.tmp`，保留已验证安装器与 `state.json`/`install-status.json`。`state.json` 仅记录 `lastCheckedAt` 与 `lastVersion`。
+- 下载前按已保留 `.partial` 大小计算剩余空间（`statfs` 需不少于剩余包大小 + 64 MiB 余量，失败/不足报磁盘错误）；有 partial 时发送 `Range: bytes=<已收字节>-`：206 校验 `Content-Range` 起始与总大小后从偏移续写，200（服务端忽略 Range）截断 partial 从头下载，416 丢弃 partial 并报可重试错误。完整传输后流式读取 `.partial` 核对大小与 SHA-256（`timingSafeEqual`），全部通过才 `rename`。校验失败/哈希不符/大小超限/416 删除 `.partial`；网络中断、取消、写失败保留已收字节用于续传，零字节 partial 会清理；不把未校验文件放入最终名、不执行。
+- 启动清理仅删除 `userData/updates` 下 `*.tmp`，保留可续传的 `*.partial`、已验证安装器与 `state.json`/`install-status.json`。`state.json` 仅记录 `lastCheckedAt` 与 `lastVersion`。
 
 ## 安装桥
 
@@ -70,7 +70,7 @@
 
 ### wrapper 普通/更新模式
 
-- Bundle 约定：内层固定 `TestAssistant-Setup-inner.exe`，另注入 `expected-version.txt`（一行 `0.3.0`）。普通模式不读取 expected-version，`TEMP/TMP=_MEIPASS`，argv 原样传给 inner，返回码保持。
+- Bundle 约定：内层固定 `TestAssistant-Setup-inner.exe`，另注入 `expected-version.txt`（一行 `0.4.0`）。普通模式不读取 expected-version，`TEMP/TMP=_MEIPASS`，argv 原样传给 inner，返回码保持。
 - 识别并从不透传参数中剔除 `--wait-pid=<pid>`、`--status-file=<绝对路径/install-status.json>`、`--relaunch-temp=<绝对路径>`；其余如 `/S` 传 inner，更新模式缺少 `/S` 时自动补上。非法/重复/相对路径参数报错不安装。
 - 更新模式：先写 `waiting` status；用 Windows `ctypes` `OpenProcess(SYNCHRONIZE)+WaitForSingleObject` 等旧 PID，最多 90000ms（已退出视为成功）；超时/API错误写 `failed` status、MessageBox、返回非0，不运行 inner，不启动旧版重复实例。
 - 等待成功后写 `installing`，以 `TEMP/TMP=_MEIPASS` 运行 `[inner, ...剩余参数]`，`shell=False`；要求返回码0、HKCU `Software\Microsoft\Windows\CurrentVersion\Uninstall\UserOperationAssistant` 的 `DisplayVersion` 等于 expected、`InstallLocation\用户操作模拟台.exe` 存在。
@@ -80,7 +80,7 @@
 ## 打包/运行依赖
 
 - 运行时仅 Node 内置模块与 Electron `contextBridge/ipcRenderer/ipcMain`；无新增 npm 依赖、无 electron-updater。
-- 构建需把 `desktop/updater/**/*.cjs` 与 `desktop/preload-updater.cjs` 打进 app.asar `build.files`（构建 owner 已在 package 配置），并在 PyInstaller wrapper 中打包固定名 inner 与 `expected-version.txt`（构建脚本已注入）；版本来自 `desktop/package.json`（当前准备 `0.3.0`）。
+- 构建需把 `desktop/updater/**/*.cjs` 与 `desktop/preload-updater.cjs` 打进 app.asar `build.files`（构建 owner 已在 package 配置），并在 PyInstaller wrapper 中打包固定名 inner 与 `expected-version.txt`（构建脚本已注入）；版本来自 `desktop/package.json`（当前准备 `0.4.0`）。
 - 测试入口：`node --test scripts/tests/updater.test.mjs`（含通过 Python 运行的 `desktop/tests/test_installer_wrapper.py`）。CI 的 `test:ts` 需由根配置 owner 将新测试文件加入。
 
 ## 已知未验证/风险
