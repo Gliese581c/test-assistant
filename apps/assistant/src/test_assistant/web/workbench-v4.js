@@ -25,6 +25,7 @@
   state.residentResumeConfirm = state.residentResumeConfirm || null;
   state.concurrencyUi = state.concurrencyUi || { open: false, value: "", busy: false, error: "" };
   state.diagnosticsUi = state.diagnosticsUi || { open: false, loading: false, data: null, error: "" };
+  state.targetUi = state.targetUi || { open: false, value: "", error: "", busy: false };
   state.cardConfigLoaded = state.cardConfigLoaded || false;
   state.moduleAccounts = state.moduleAccounts || null;
   state.dailySampleDetail = state.dailySampleDetail || null;
@@ -149,12 +150,21 @@
   function normalizeModules(rawModules, card) {
     return moduleDefs().map((def) => normalizeModuleEntry(Array.isArray(rawModules) ? rawModules.find((m) => m && m.moduleId === def.id) : null, def, card));
   }
-  function countModuleAccounts(modules) { return (modules || []).reduce((sum, m) => sum + (Array.isArray(m && m.userIds) ? m.userIds.length : 0), 0); }
+  function collectModuleAccounts(modules) {
+    const union = new Set();
+    (modules || []).forEach((m) => { if (m && Array.isArray(m.userIds)) m.userIds.forEach((id) => { if (typeof id === "string" && id.trim()) union.add(id.trim()); }); });
+    return union;
+  }
+  function countModuleAccounts(modules) { return collectModuleAccounts(modules).size; }
   function sanitizeModuleAccounts(modules, pool) {
-    const allowed = new Set(pool); const seen = new Set(); const maxAccounts = moduleLimits().maxAccounts; let total = 0;
+    const allowed = new Set(pool); const union = new Set(); const maxAccounts = moduleLimits().maxAccounts;
     return (modules || []).map((m) => {
-      const userIds = [];
-      (Array.isArray(m.userIds) ? m.userIds : []).forEach((id) => { if (allowed.has(id) && !seen.has(id) && total < maxAccounts) { seen.add(id); userIds.push(id); total += 1; } });
+      const userIds = []; const seen = new Set();
+      (Array.isArray(m.userIds) ? m.userIds : []).forEach((id) => {
+        if (!allowed.has(id) || seen.has(id)) return;
+        if (!union.has(id) && union.size >= maxAccounts) return;
+        seen.add(id); userIds.push(id); union.add(id);
+      });
       let concurrency = Number.isInteger(Number(m.concurrency)) && Number(m.concurrency) >= 1 ? Math.min(64, Number(m.concurrency)) : 1;
       if (userIds.length && concurrency > userIds.length) concurrency = userIds.length;
       if (!userIds.length) concurrency = 1;
@@ -333,19 +343,13 @@
         const entry = cfg && Array.isArray(cfg.modules) ? cfg.modules.find((m) => m && m.moduleId === sm.moduleId) || null : null;
         return { def, entry, accounts: Number(sm.userCount || 0), concurrency: entry ? (Number.isFinite(Number(entry.concurrency)) ? Number(entry.concurrency) : 0) : 0, enabled: true, sample: sm };
       });
-      return { moduleCount: modules.length, accounts: modules.reduce((s, m) => s + m.accounts, 0), concurrency: modules.reduce((s, m) => s + m.concurrency, 0), macroCount: modules.reduce((s, m) => s + (m.entry && Array.isArray(m.entry.macroIds) ? m.entry.macroIds.length : 0), 0), modules };
+      const sampleIds = new Set(); let hasSampleIds = false; modules.forEach((m) => { if (m.sample && Array.isArray(m.sample.userIds) && m.sample.userIds.length) { hasSampleIds = true; m.sample.userIds.forEach((id) => { if (typeof id === "string" && id) sampleIds.add(id); }); } });
+      const sampleAccounts = hasSampleIds ? sampleIds.size : modules.reduce((s, m) => s + m.accounts, 0);
+      return { moduleCount: modules.length, accounts: sampleAccounts, concurrency: modules.reduce((s, m) => s + m.concurrency, 0), macroCount: modules.reduce((s, m) => s + (m.entry && Array.isArray(m.entry.macroIds) ? m.entry.macroIds.length : 0), 0), modules };
     }
     const active = entries.filter((x) => x.entry && Array.isArray(x.entry.userIds) && x.entry.userIds.length > 0);
     const modules = active.map((x) => ({ def: x.def, entry: x.entry, accounts: x.entry.userIds.length, concurrency: Number.isFinite(Number(x.entry.concurrency)) ? Number(x.entry.concurrency) : 0, enabled: true }));
-    return { moduleCount: modules.length, accounts: modules.reduce((s, m) => s + m.accounts, 0), concurrency: modules.reduce((s, m) => s + m.concurrency, 0), macroCount: modules.reduce((s, m) => s + (m.entry && Array.isArray(m.entry.macroIds) ? m.entry.macroIds.length : 0), 0), modules };
-  }
-  function firstDuplicateUser(entries) {
-    const seen = new Set();
-    for (const { entry } of entries) {
-      const ids = entry && Array.isArray(entry.userIds) ? entry.userIds : [];
-      for (const id of ids) { if (seen.has(id)) return id; seen.add(id); }
-    }
-    return "";
+    return { moduleCount: modules.length, accounts: countModuleAccounts(modules.map((m) => m.entry)), concurrency: modules.reduce((s, m) => s + m.concurrency, 0), macroCount: modules.reduce((s, m) => s + (m.entry && Array.isArray(m.entry.macroIds) ? m.entry.macroIds.length : 0), 0), modules };
   }
   function writeCfgProblem(draft) {
     const allowedIds = new Set(writeMacros().map((m) => m.id));
@@ -370,8 +374,6 @@
       const entries = orderedDraftEntries(draft);
       const active = entries.filter((x) => x.entry.enabled || (Array.isArray(x.entry.userIds) && x.entry.userIds.length > 0));
       if (!active.length) return "尚未配置：请至少为 1 个模块选择账号与宏";
-      const duplicate = firstDuplicateUser(entries);
-      if (duplicate) return "同一账号只能属于一个模块：" + duplicate;
       for (const { def, entry } of active) {
         if (!Array.isArray(entry.userIds) || !entry.userIds.length) return "「" + def.name + "」已启用，请至少设置 1 个账号";
         const allowed = new Set(moduleMacroIds(def, "daily"));
@@ -380,8 +382,8 @@
         if (!Number.isInteger(entry.concurrency) || entry.concurrency < 1) return "「" + def.name + "」并发 N 必须是 1–" + entry.userIds.length + " 的整数";
         if (entry.concurrency > entry.userIds.length) return "「" + def.name + "」并发 N 不能超过该模块账号人数 " + entry.userIds.length;
       }
-      const totalAccounts = active.reduce((s, x) => s + x.entry.userIds.length, 0);
-      if (totalAccounts > limits.maxAccounts) return "日常账号人数合计 " + totalAccounts + " 人，超过上限 " + limits.maxAccounts;
+      const totalAccounts = countModuleAccounts(active.map((x) => x.entry));
+      if (totalAccounts > limits.maxAccounts) return "日常账号池合计 " + totalAccounts + " 人（按去重账号计），超过上限 " + limits.maxAccounts;
       const totalConcurrency = active.reduce((s, x) => s + x.entry.concurrency, 0);
       if (totalConcurrency > limits.maxConcurrencyTotal) return "各模块并发合计 " + totalConcurrency + " 超过上限 " + limits.maxConcurrencyTotal + "，请调低模块并发 N";
       return "";
@@ -394,8 +396,9 @@
       const smods = currentSampleModules();
       if (!smods.length) return "最近日常样本不是模块配置模式或尚无可用的模块归属，无法沿用；请先运行一次新的日常只读任务";
       const entries = orderedDraftEntries(draft);
-      const totalAccounts = smods.reduce((s, sm) => s + Number(sm.userCount || 0), 0);
-      if (totalAccounts > limits.maxAccounts) return "常驻账号人数合计 " + totalAccounts + " 人，超过上限 " + limits.maxAccounts;
+      const sampleIds = collectModuleAccounts(smods.map((sm) => ({ userIds: sm.userIds || [] })));
+      const totalAccounts = sampleIds.size > 0 ? sampleIds.size : smods.reduce((s, sm) => s + Number(sm.userCount || 0), 0);
+      if (totalAccounts > limits.maxAccounts) return "常驻账号池合计 " + totalAccounts + " 人（按去重账号计），超过上限 " + limits.maxAccounts;
       let totalConcurrency = 0;
       for (const sm of smods) {
         const def = moduleDef(sm.moduleId);
@@ -415,8 +418,6 @@
     const entries = orderedDraftEntries(draft);
     const active = entries.filter((x) => x.entry.enabled || (Array.isArray(x.entry.userIds) && x.entry.userIds.length > 0));
     if (!active.length) return "尚未配置：请至少为 1 个模块选择账号与宏";
-    const duplicate = firstDuplicateUser(entries);
-    if (duplicate) return "同一账号只能属于一个模块：" + duplicate;
     for (const { def, entry } of active) {
       if (!Array.isArray(entry.userIds) || !entry.userIds.length) return "「" + def.name + "」已启用，请至少设置 1 个账号";
       const calibrated = moduleMacroIds(def, "resident");
@@ -427,8 +428,8 @@
       if (!Number.isInteger(entry.concurrency) || entry.concurrency < 1) return "「" + def.name + "」并发 N 必须是 1–" + entry.userIds.length + " 的整数";
       if (entry.concurrency > entry.userIds.length) return "「" + def.name + "」并发 N 不能超过该模块账号人数 " + entry.userIds.length;
     }
-    const totalAccounts = active.reduce((s, x) => s + x.entry.userIds.length, 0);
-    if (totalAccounts > limits.maxAccounts) return "常驻账号池合计 " + totalAccounts + " 人，超过上限 " + limits.maxAccounts;
+    const totalAccounts = countModuleAccounts(active.map((x) => x.entry));
+    if (totalAccounts > limits.maxAccounts) return "常驻账号池合计 " + totalAccounts + " 人（按去重账号计），超过上限 " + limits.maxAccounts;
     const totalConcurrency = active.reduce((s, x) => s + x.entry.concurrency, 0);
     if (totalConcurrency > limits.maxConcurrencyTotal) return "各模块并发合计 " + totalConcurrency + " 超过上限 " + limits.maxConcurrencyTotal + "，请调低模块并发 N";
     return "";
@@ -510,8 +511,66 @@
     return state.activeCard === "write";
   }
 
-  window.renderHeader = function renderHeaderV4() {
-    const catalog = state.catalog;
+  function targetRawUrl() {
+    return String((state.catalog && state.catalog.limits && state.catalog.limits.targetUrl) || "").trim();
+  }
+  function targetIsConfigured(raw) {
+    const value = raw === undefined ? targetRawUrl() : String(raw || "").trim();
+    return /^https?:\/\//i.test(value) && !/example\.invalid/i.test(value);
+  }
+  function validateTargetInput(raw) {
+    const value = String(raw || "").trim();
+    if (!value) return "请输入目标系统地址";
+    if (value.length > 2048) return "目标地址不能超过 2048 个字符";
+    if (/[\u0000-\u001f\u007f]/.test(value)) return "目标地址不能包含控制字符";
+    if (/\s/.test(value)) return "目标地址不能包含空白字符";
+    let parsed;
+    try { parsed = new URL(value); } catch (error) { return "目标地址必须是 http:// 或 https:// 开头的有效地址"; }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "目标地址必须是 http:// 或 https:// 开头的有效地址";
+    if (!parsed.hostname) return "目标地址缺少主机名";
+    if (parsed.username || parsed.password) return "目标地址不能包含账号或密码";
+    const host = parsed.hostname.replace(/\.$/, "");
+    if (/(^|\.)invalid$/i.test(host)) return "请输入真实可访问的目标系统地址，不能使用示例占位域名";
+    return "";
+  }
+  function openTargetModal() {
+    if (state.targetUi && state.targetUi.open) return;
+    const raw = targetRawUrl();
+    state.targetUi = { open: true, value: targetIsConfigured(raw) ? raw : "", error: "", busy: false };
+    state.modalReturnFocus = describeFocus(document.activeElement);
+    state.focusRequest = "#target-url-input";
+    render();
+  }
+  function closeTargetModal() {
+    const ui = state.targetUi;
+    if (!ui || !ui.open || ui.busy) return;
+    ui.open = false; ui.error = "";
+    state.focusRequest = state.modalReturnFocus || '[data-action="rc-open-target"]';
+    state.modalReturnFocus = null;
+    render();
+  }
+  async function saveTargetUrl() {
+    const ui = state.targetUi;
+    if (!ui || !ui.open || ui.busy) return;
+    const value = String(ui.value || "").trim();
+    const problem = validateTargetInput(value);
+    if (problem) { ui.error = problem; state.focusRequest = "#target-url-input"; render(); return; }
+    ui.busy = true; ui.error = ""; render();
+    try {
+      const result = await api("/api/settings/target", { method: "PUT", body: JSON.stringify({ targetUrl: value }) });
+      if (state.targetUi !== ui) return;
+      ui.busy = false; ui.open = false; ui.value = ""; ui.error = "";
+      if (state.catalog) { state.catalog.limits = state.catalog.limits || {}; state.catalog.limits.targetUrl = String((result && result.targetUrl) || value); }
+      state.focusRequest = state.modalReturnFocus || '[data-action="rc-open-target"]';
+      state.modalReturnFocus = null;
+      render(); showToast("目标地址已保存，将用于后续新建会话", "ok");
+    } catch (error) {
+      ui.busy = false; ui.error = error.message || String(error);
+      state.focusRequest = "#target-url-input"; render(); showToast(ui.error, "error");
+    }
+  }
+
+  window.renderHeader = function renderHeaderV4() {    const catalog = state.catalog;
     const rawTarget = (catalog && catalog.limits && catalog.limits.targetUrl) || "";
     const target = /example\.invalid/i.test(rawTarget) ? "" : rawTarget;
     const snap = state.snapshot;
@@ -531,8 +590,10 @@
     } else if (page === "workbench" && state.view === "advanced") { statusLabel = "高级设置"; statusKind = "neutral"; }
     const targetHref = /^https?:\/\//i.test(target) ? target : "";
     const targetChip = targetHref
-      ? '<a class="hdr-chip target" href="' + esc(targetHref) + '" target="_blank" rel="noopener noreferrer" title="在新窗口打开目标系统" aria-label="在新窗口打开目标系统：' + esc(target) + '">' + dot("blue") + '<span>目标：' + esc(target) + '</span><span class="arrow">↗</span></a>'
-      : '<span class="hdr-chip target">' + dot("gray") + '<span>目标地址未配置</span></span>';
+      ? '<span class="hdr-chip target target-configured" role="group" aria-label="目标系统">' +
+          '<button type="button" class="target-chip-main" data-action="rc-open-target" aria-label="配置目标地址：' + esc(target) + '" title="配置目标地址">' + dot("blue") + '<span class="target-chip-text">目标：' + esc(target) + '</span><span class="target-chip-edit">配置</span></button>' +
+          '<a class="target-chip-open" href="' + esc(targetHref) + '" target="_blank" rel="noopener noreferrer" title="在新窗口打开目标系统" aria-label="在新窗口打开目标系统">↗</a></span>'
+      : '<button type="button" class="hdr-chip target target-unset" data-action="rc-open-target" aria-label="目标地址未配置，点击配置目标地址" title="配置目标地址">' + dot("gray") + '<span class="target-chip-text">目标地址未配置</span><span class="target-chip-edit">去配置 ›</span></button>';
     const writeMode = isWriteContext();
     const guard = writeMode
       ? '<span class="hdr-chip guard guard-write">' + dot("amber") + '<span>隔离写入 · 仅合成对象</span></span>'
@@ -901,7 +962,7 @@
     state.runConfirm = null;
     state.busy = true;
     state.scenarioId = body.scenarioId; state.intensity = body.intensity; state.seed = body.seed;
-    if (Array.isArray(body.modules)) state.userCount = body.modules.reduce((sum, m) => sum + (Array.isArray(m.userIds) ? m.userIds.length : 0), 0);
+    if (Array.isArray(body.modules)) state.userCount = countModuleAccounts(body.modules);
     else state.userCount = body.userCount;
     state.focusRequest = "#main-content";
     render();
@@ -1084,40 +1145,35 @@
     const limits = moduleLimits();
     const pool = accountIdsPool();
     const current = Array.isArray(entry.userIds) ? entry.userIds : [];
-    const usedByOthers = new Set(); let others = 0;
-    (ui.draft.modules || []).forEach((m) => {
-      if (!m || m.moduleId === moduleId || !Array.isArray(m.userIds)) return;
-      others += m.userIds.length;
-      m.userIds.forEach((id) => usedByOthers.add(id));
-    });
     const currentSet = new Set(current);
-    const addable = pool.filter((id) => !usedByOthers.has(id) && !currentSet.has(id)).length;
-    return Math.max(0, Math.min(Math.max(0, limits.maxAccounts - others), current.length + addable));
+    const others = collectModuleAccounts((ui.draft.modules || []).filter((m) => m && m.moduleId !== moduleId));
+    const union = new Set([...others, ...currentSet]);
+    const slots = Math.max(0, limits.maxAccounts - union.size);
+    const addExisting = pool.filter((id) => !currentSet.has(id) && others.has(id)).length;
+    const addNew = pool.filter((id) => !currentSet.has(id) && !union.has(id)).length;
+    return Math.max(0, Math.min(limits.maxAccounts, current.length + addExisting + Math.min(addNew, slots)));
   }
   function draftAccountLimitMessage(moduleId) {
-    const ui = state.cardConfigUi; const entry = draftModuleEntry(moduleId);
-    const limits = moduleLimits();
-    let others = 0;
-    (ui && ui.draft && Array.isArray(ui.draft.modules) ? ui.draft.modules : []).forEach((m) => { if (m && m.moduleId !== moduleId && Array.isArray(m.userIds)) others += m.userIds.length; });
-    const current = entry && Array.isArray(entry.userIds) ? entry.userIds.length : 0;
-    if (others + current >= limits.maxAccounts) return (ui.card === "daily" ? "日常" : "常驻") + "账号人数合计最多 " + limits.maxAccounts + " 人";
-    return "没有更多可用账号可分配到该模块（授权账号共 " + accountIdsPool().length + " 人）";
+    const ui = state.cardConfigUi;
+    const max = moduleLimits().maxAccounts;
+    return "没有更多可用账号可分配到该模块（账号池共 " + accountIdsPool().length + " 人，去重后合计最多 " + max + " 人）";
   }
   function applyDraftAccountCount(moduleId, target) {
     const ui = state.cardConfigUi; const entry = draftModuleEntry(moduleId);
     if (!ui || !ui.draft || !entry) return 0;
     if (ui.accountBatchBusy) return Array.isArray(entry.userIds) ? entry.userIds.length : 0;
     if (ui.card === "resident" && ui.draft.accountSource === "daily-sample") return Array.isArray(entry.userIds) ? entry.userIds.length : 0;
+    const limits = moduleLimits();
     const pool = accountIdsPool();
-    const usedByOthers = new Set();
-    (ui.draft.modules || []).forEach((m) => { if (m && m.moduleId !== moduleId && Array.isArray(m.userIds)) m.userIds.forEach((id) => usedByOthers.add(id)); });
+    const others = collectModuleAccounts((ui.draft.modules || []).filter((m) => m && m.moduleId !== moduleId));
     let ids = Array.isArray(entry.userIds) ? entry.userIds.slice() : [];
     const desired = Math.max(0, Math.floor(Number(target) || 0));
     if (desired < ids.length) ids = ids.slice(0, desired);
+    const union = new Set([...others, ...ids]);
     while (ids.length < desired) {
-      const next = pool.find((id) => !ids.includes(id) && !usedByOthers.has(id));
+      const next = pool.find((id) => !ids.includes(id) && (union.has(id) || union.size < limits.maxAccounts));
       if (!next) break;
-      ids.push(next);
+      ids.push(next); union.add(next);
     }
     entry.userIds = ids;
     entry.enabled = ids.length > 0;
@@ -1155,7 +1211,7 @@
     if (target > max) target = max;
     if (target > 64) target = 64;
     applyDraftAccountCount(moduleId, target);
-    if (Number(text) > target) showToast("账号人数最多 " + target + " 人（受授权账号数与合计上限约束）", "error");
+    if (Number(text) > target) showToast("账号人数最多 " + target + " 人（受账号池与去重合计上限约束）", "error");
     render();
     return true;
   }
@@ -1198,11 +1254,9 @@
       clearAccountBatchForManualChange(ui, moduleId);
       render(); return;
     }
-    const owner = (ui.draft.modules || []).find((m) => m && m.moduleId !== moduleId && Array.isArray(m.userIds) && m.userIds.includes(userId));
-    if (owner) { const ownerDef = moduleDef(owner.moduleId); showToast("该账号已属于「" + (ownerDef ? ownerDef.name : owner.moduleId) + "」，每个账号只能属于一个模块；请先在原模块移除", "error"); return; }
-    const total = (ui.draft.modules || []).reduce((sum, m) => sum + (Array.isArray(m && m.userIds) ? m.userIds.length : 0), 0);
+    const union = collectModuleAccounts(ui.draft.modules);
     const max = moduleLimits().maxAccounts;
-    if (total >= max) { showToast((ui.card === "daily" ? "日常账号人数合计" : "常驻账号人数合计") + "最多 " + max + " 人", "error"); return; }
+    if (!union.has(userId) && union.size >= max) { showToast("账号池合计最多 " + max + " 人（同一账号加入多个模块不重复计数）", "error"); return; }
     entry.userIds = entry.userIds.concat([userId]);
     entry.enabled = true;
     clampDraftConcurrency(moduleId);
@@ -1305,23 +1359,17 @@
   function classifyAccountMatch(ui, moduleId, matchedUserIds) {
     const pool = accountPool();
     const poolSet = new Set(pool.map((a) => String(a.userId || "")));
-    const owners = new Map();
-    (ui && ui.draft && Array.isArray(ui.draft.modules) ? ui.draft.modules : []).forEach((m) => {
-      if (m && m.moduleId !== moduleId && Array.isArray(m.userIds)) m.userIds.forEach((id) => owners.set(id, m.moduleId));
-    });
-    const available = []; const owned = []; const unavailable = []; const seen = new Set();
+    const available = []; const unavailable = []; const seen = new Set();
     (Array.isArray(matchedUserIds) ? matchedUserIds : []).forEach((raw) => {
       if (typeof raw !== "string" || !raw || seen.has(raw)) return;
       seen.add(raw);
       if (!poolSet.has(raw)) { unavailable.push(raw); return; }
-      if (owners.has(raw)) { owned.push(raw); return; }
       available.push(raw);
     });
-    return { available, owned, unavailable };
+    return { available, owned: [], unavailable };
   }
   function accountBatchNoMatchMessage(counts) {
     const parts = [];
-    if (counts.ownedCount > 0) parts.push("已属其他模块 " + counts.ownedCount + " 人");
     if (counts.unavailableCount > 0) parts.push("不可用 " + counts.unavailableCount + " 人");
     if (counts.missingCount > 0) parts.push("未找到 " + counts.missingCount + " 人");
     if (counts.ambiguousCount > 0) parts.push("姓名重复 " + counts.ambiguousCount + " 人");
@@ -1348,6 +1396,17 @@
     if (!available.length) {
       ui.accountBatchResult = null; ui.accountBatchUndo = null;
       ui.accountBatchError = accountBatchNoMatchMessage(counts);
+      if (source === "paste") { ui.accountPasteModuleId = moduleId; state.focusRequest = "#cfg-account-paste-input"; }
+      else { state.focusRequest = '[data-action="cfg-module-accounts-upload"][data-value="' + moduleId + '"]'; }
+      render();
+      revealAccountPickerElement(source === "paste" ? "#cfg-account-paste-input" : '[data-action="cfg-module-accounts-upload"][data-value="' + moduleId + '"]');
+      return false;
+    }
+    const othersUnion = collectModuleAccounts((ui.draft.modules || []).filter((m) => m && m.moduleId !== moduleId));
+    const unionAfter = new Set([...othersUnion, ...available]);
+    if (unionAfter.size > moduleLimits().maxAccounts) {
+      ui.accountBatchResult = null; ui.accountBatchUndo = null;
+      ui.accountBatchError = "账号池按去重人数合计 " + unionAfter.size + " 人，超过上限 " + moduleLimits().maxAccounts + " 人；请减少名单或先移除其他模块的部分账号。";
       if (source === "paste") { ui.accountPasteModuleId = moduleId; state.focusRequest = "#cfg-account-paste-input"; }
       else { state.focusRequest = '[data-action="cfg-module-accounts-upload"][data-value="' + moduleId + '"]'; }
       render();
@@ -1592,7 +1651,7 @@
     const entry = draftModuleEntry(moduleId);
     if (!def || !entry) return "";
     const current = new Set(Array.isArray(entry.userIds) ? entry.userIds : []);
-    const total = (ui.draft.modules || []).reduce((sum, m) => sum + (Array.isArray(m && m.userIds) ? m.userIds.length : 0), 0);
+    const total = countModuleAccounts(ui.draft.modules);
     const head = '<div class="cfg-panel-head"><strong>指定账号 · ' + esc(def.name) + '</strong><span class="tiny soft">已选 ' + current.size + ' 人 · 账号池 ' + total + ' / ' + moduleLimits().maxAccounts + '</span><button type="button" class="link-btn" data-action="cfg-close-module-accounts">收起</button></div>';
     if (ui.accountsLoading) return '<div class="cfg-module-panel cfg-account-picker" role="group" aria-label="为' + esc(def.name) + '指定账号">' + head + '<div class="cfg-account-note">正在读取账号清单…</div></div>';
     if (ui.accountsError) return '<div class="cfg-module-panel cfg-account-picker" role="group" aria-label="为' + esc(def.name) + '指定账号">' + head + '<div class="cfg-account-note warning">账号清单读取失败：' + esc(ui.accountsError) + '</div></div>';
@@ -1605,9 +1664,7 @@
     const rowHtml = rows.length ? rows.map((a) => {
       const id = String(a.userId || "");
       const checked = current.has(id);
-      const owner = (ui.draft.modules || []).find((m) => m && m.moduleId !== moduleId && Array.isArray(m.userIds) && m.userIds.includes(id));
-      const ownerDef = owner ? moduleDef(owner.moduleId) : null;
-      return '<button type="button" class="cfg-account-row' + (checked ? " checked" : "") + (owner ? " owned" : "") + '" data-action="cfg-toggle-account" data-module="' + esc(moduleId) + '" data-value="' + esc(id) + '" aria-pressed="' + (checked ? "true" : "false") + '"' + disabledAttr + '><span class="cfg-check">' + (checked ? "✓" : "") + '</span><span class="cfg-account-name">' + esc(a.displayName || id) + '</span><span class="cfg-account-role">' + esc(a.role || "未指定") + '</span>' + (owner ? '<span class="chip neutral cfg-owner-chip">已属 ' + esc(ownerDef ? ownerDef.name : owner.moduleId) + '</span>' : "") + '<span class="cfg-account-id mono">' + esc(id) + '</span></button>';
+      return '<button type="button" class="cfg-account-row' + (checked ? " checked" : "") + '" data-action="cfg-toggle-account" data-module="' + esc(moduleId) + '" data-value="' + esc(id) + '" aria-pressed="' + (checked ? "true" : "false") + '"' + disabledAttr + '><span class="cfg-check">' + (checked ? "✓" : "") + '</span><span class="cfg-account-name">' + esc(a.displayName || id) + '</span><span class="cfg-account-role">' + esc(a.role || "未指定") + '</span><span class="cfg-account-id mono">' + esc(id) + '</span></button>';
     }).join("") : '<div class="tiny soft cfg-empty">' + (accounts.length ? "没有匹配账号" : "尚未导入账号；请先在“管理账号”中导入账号") + '</div>';
     const toolbar = '<div class="cfg-account-toolbar" role="group" aria-label="批量选择' + esc(def.name) + '账号">' +
       '<input id="cfg-account-search" class="cfg-search" type="search" data-cfg-search="account" placeholder="搜索姓名、角色或账号" autocomplete="off" spellcheck="false" value="' + esc(ui.accountSearch || "") + '" aria-label="搜索姓名、角色或账号">' +
@@ -1632,12 +1689,11 @@
       const detailTitle = detailParts.join(" · ") || "全部匹配";
       const sourceLabel = r.source === "file" ? r.filename : "粘贴名单";
       const chipsHtml = '<span class="chip green">已匹配并选中 ' + fmtCount(r.selectedCount) + ' 人</span>' +
-        (r.ownedCount > 0 ? '<span class="chip amber">已属其他模块 ' + fmtCount(r.ownedCount) + ' 人</span>' : "") +
         (r.unmatchedCount > 0 ? '<span class="chip neutral cfg-batch-unmatched" title="' + esc(detailTitle) + '" aria-label="' + esc("未匹配 " + r.unmatchedCount + " 人：" + detailTitle) + '">未匹配 ' + fmtCount(r.unmatchedCount) + ' 人</span>' : "");
       areaHtml = '<div class="cfg-batch-result" data-account-batch-result="' + esc(r.source) + '" role="status"><div class="cfg-batch-result-row"><span class="cfg-batch-icon" aria-hidden="true">' + (r.source === "file" ? "X" : "≡") + '</span><strong class="cfg-batch-source">' + esc(sourceLabel) + '</strong>' + chipsHtml +
         '<button type="button" class="link-btn cfg-batch-undo" data-action="cfg-module-accounts-undo" data-value="' + esc(moduleId) + '"' + disabledAttr + '>撤销本次批量选择</button></div><div class="cfg-batch-note tiny soft">已替换本模块草稿选择（原 ' + fmtCount(r.previousCount) + ' 人）；其他模块不受影响，点“应用配置”才生效。</div></div>';
     } else {
-      areaHtml = '<div class="cfg-account-hint">' + dot("blue") + '<span>按账号或姓名批量选中本模块账号；已属其他模块的账号会跳过。</span></div>';
+      areaHtml = '<div class="cfg-account-hint">' + dot("blue") + '<span>按账号或姓名批量选中本模块账号；其他模块的账号选择不受影响。</span></div>';
     }
     return '<div class="cfg-module-panel cfg-account-picker" role="group" aria-label="为' + esc(def.name) + '指定账号">' + head + toolbar + busyHtml + errorHtml + areaHtml + '<div class="cfg-account-list">' + rowHtml + '</div></div>';
   }
@@ -1685,13 +1741,13 @@
     const defs = moduleDefs();
     const parts = []; let total = 0;
     defs.forEach((def) => { const ids = moduleReviewMacroIds(def, "daily"); if (ids.length) { total += ids.length; parts.push(def.name + " " + ids.length + " 个（" + ids.join("、") + "）"); } });
-    return '<div class="cfg-notes"><div class="cfg-note-line">' + dot("blue") + '<span>每个模块需分别选择宏和账号；0 人表示该模块不启用且不参与本次模拟。</span></div><div class="cfg-note-line">' + dot("blue") + '<span>账号人数可直接用 −/＋ 从可模拟账号池按顺序补齐，或点“指定账号 ›”手工精确选择（支持搜索、上传 Excel 或粘贴名单）；人数减少时并发 N 自动钳制到不超过人数。</span></div><div class="cfg-note-line">' + dot("blue") + '<span>账号人数可多于并发 N：同一模块同时最多 N 个账号执行宏，其余账号排队等待；同一账号只能属于一个模块。</span></div>' + (total ? '<div class="cfg-note-line amber">' + dot("amber") + '<span>待复核 ' + total + ' 个暂按建议归属：' + esc(parts.join("；")) + '。</span></div>' : "") + '</div>';
+    return '<div class="cfg-notes"><div class="cfg-note-line">' + dot("blue") + '<span>每个模块需分别选择宏和账号；0 人表示该模块不启用且不参与本次模拟。</span></div><div class="cfg-note-line">' + dot("blue") + '<span>账号人数可直接用 −/＋ 从可模拟账号池按顺序补齐，或点“指定账号 ›”手工精确选择（支持搜索、上传 Excel 或粘贴名单）；人数减少时并发 N 自动钳制到不超过人数。</span></div><div class="cfg-note-line">' + dot("blue") + '<span>同一账号可加入多个模块；每轮运行每个账号只开一个浏览器会话，按所属模块执行宏并受各模块并发 N 限制。</span></div>' + (total ? '<div class="cfg-note-line amber">' + dot("amber") + '<span>待复核 ' + total + ' 个暂按建议归属：' + esc(parts.join("；")) + '。</span></div>' : "") + '</div>';
   }
   function renderResidentNotesHtml() {
     const defs = moduleDefs(); const limits = moduleLimits();
     let totalCal = 0; let revTotal = 0; const parts = [];
     defs.forEach((def) => { totalCal += moduleMacroIds(def, "resident").length; const ids = moduleReviewMacroIds(def, "resident"); if (ids.length) { revTotal += ids.length; parts.push(def.name + " " + ids.join("、")); } });
-    return '<div class="cfg-notes"><div class="cfg-note-line">' + dot("blue") + '<span>每个账号只属于 1 个模块；每账号每次完成后在 29–31 分钟内独立随机下一次（均值 30 分钟）。账号人数可用 −/＋ 从可模拟账号池按顺序补齐或点“指定账号 ›”手工精确选择（支持搜索、上传 Excel 或粘贴名单）；0 人表示该模块不启用，总数 ≤' + limits.maxAccounts + '。</span></div>' + (totalCal ? '<div class="cfg-note-line amber">' + dot("amber") + '<span>常驻仅用已校准 G0/P0/P1 共 ' + totalCal + ' 个；' + (revTotal ? '其中待复核 ' + revTotal + ' 个（' + esc(parts.join("；")) + '）暂按建议归属计入各模块，': "") + '其余 ' + (totalCal - revTotal) + ' 个已确认。</span></div>' : "") + '</div>';
+    return '<div class="cfg-notes"><div class="cfg-note-line">' + dot("blue") + '<span>每账号每次完成后在 29–31 分钟内独立随机下一次（均值 30 分钟）；同一账号可加入多个模块，每次在所属模块间轮换执行一个已校准宏。账号人数可用 −/＋ 从可模拟账号池按顺序补齐或点“指定账号 ›”手工精确选择（支持搜索、上传 Excel 或粘贴名单）；0 人表示该模块不启用，账号池按去重人数 ≤' + limits.maxAccounts + '。</span></div>' + (totalCal ? '<div class="cfg-note-line amber">' + dot("amber") + '<span>常驻仅用已校准 G0/P0/P1 共 ' + totalCal + ' 个；' + (revTotal ? '其中待复核 ' + revTotal + ' 个（' + esc(parts.join("；")) + '）暂按建议归属计入各模块，': "") + '其余 ' + (totalCal - revTotal) + ' 个已确认。</span></div>' : "") + '</div>';
   }
   function renderProfileNoteHtml() {
     return '<div class="cfg-profile-note">' + dot("blue") + '<div><div class="cfg-profile-note-title">画像 · 开始只读模拟时随机分配</div><div class="tiny soft">本次参与账号随机分配到五类画像；一次运行内固定，不写回账号清单。</div></div></div>';
@@ -1727,7 +1783,7 @@
     if (!ui.open || !ui.card || !ui.draft) return "";
     if (ui.card === "write") return renderWriteDrawer(ui);
     const card = ui.card; const draft = ui.draft; const isResident = card === "resident"; const problem = cfgProblem(draft, card); const limits = moduleLimits();
-    const header = '<div class="drawer-head"><div class="drawer-kicker">' + esc(cardDisplayName(card)) + ' · 卡片配置</div><div class="drawer-head-row"><h2 class="drawer-title" id="card-config-title">' + (isResident ? "配置常驻模块" : "配置日常模块") + '</h2><span class="drawer-head-right"><button type="button" class="drawer-close" data-action="close-card-config" data-autofocus aria-label="关闭卡片配置">×</button></span></div><div class="tiny soft">只作用于“' + esc(cardDisplayName(card)) + '”卡片；每个账号同一时刻只属于一个功能模块。</div></div>';
+    const header = '<div class="drawer-head"><div class="drawer-kicker">' + esc(cardDisplayName(card)) + ' · 卡片配置</div><div class="drawer-head-row"><h2 class="drawer-title" id="card-config-title">' + (isResident ? "配置常驻模块" : "配置日常模块") + '</h2><span class="drawer-head-right"><button type="button" class="drawer-close" data-action="close-card-config" data-autofocus aria-label="关闭卡片配置">×</button></span></div><div class="tiny soft">只作用于“' + esc(cardDisplayName(card)) + '”卡片；同一账号可加入多个模块，每轮运行每个账号只开一个浏览器会话。</div></div>';
     let body = "";
     if (!moduleDefs().length) {
       body = '<div class="cfg-account-note warning">服务端尚未提供功能模块配置（catalog.modules），暂时无法配置日常与常驻模块。</div>';
@@ -1744,7 +1800,7 @@
         body = '<div class="cfg-section">' + tabs + banner + rows + renderModuleMacroPanel(ui, card) + '</div>' + renderResidentNotesHtml() + renderModuleSummaryBoxes(card, draft);
       } else {
         const totals = moduleTotals(draft, "resident");
-        body = '<div class="cfg-section">' + tabs + '<div class="cfg-account-note cfg-custom-banner"><div><span class="cfg-custom-title">自定义分配账号 · ' + fmtCount(totals.accounts) + ' 人</span> ' + chip("每账号仅属 1 个模块", "blue") + '</div><div class="tiny soft">可直接用各模块“账号人数” −/＋ 从可模拟账号池按顺序补齐，或点“指定账号 ›”手工精确选择（支持搜索、上传 Excel 或粘贴名单）；已在其他模块的账号不可重复选择，账号池合计不超过 ' + limits.maxAccounts + ' 人，0 人表示该模块不启用。</div></div><div class="cfg-section-head cfg-resident-section-head"><span class="cfg-section-title">按模块配置并发与宏</span><span class="tiny soft">账号池 ' + fmtCount(totals.accounts) + ' / ' + limits.maxAccounts + ' 人</span></div><div class="cfg-module-head"><span>功能模块</span><span>宏范围</span><span>账号人数</span><span>并发 N</span></div>' + renderModuleRows(draft, card, null) + renderModuleMacroPanel(ui, card) + renderModuleAccountPanel(ui, card) + '</div>' + renderResidentNotesHtml() + renderModuleSummaryBoxes(card, draft);
+        body = '<div class="cfg-section">' + tabs + '<div class="cfg-account-note cfg-custom-banner"><div><span class="cfg-custom-title">自定义分配账号 · ' + fmtCount(totals.accounts) + ' 人</span> ' + chip("同一账号可跨模块", "blue") + '</div><div class="tiny soft">可直接用各模块“账号人数” −/＋ 从可模拟账号池按顺序补齐，或点“指定账号 ›”手工精确选择（支持搜索、上传 Excel 或粘贴名单）；同一账号可加入多个模块，账号池按去重人数不超过 ' + limits.maxAccounts + ' 人，0 人表示该模块不启用。</div></div><div class="cfg-section-head cfg-resident-section-head"><span class="cfg-section-title">按模块配置并发与宏</span><span class="tiny soft">账号池 ' + fmtCount(totals.accounts) + ' / ' + limits.maxAccounts + ' 人</span></div><div class="cfg-module-head"><span>功能模块</span><span>宏范围</span><span>账号人数</span><span>并发 N</span></div>' + renderModuleRows(draft, card, null) + renderModuleMacroPanel(ui, card) + renderModuleAccountPanel(ui, card) + '</div>' + renderResidentNotesHtml() + renderModuleSummaryBoxes(card, draft);
       }
     } else {
       const totals = moduleTotals(draft, "daily");
@@ -2415,9 +2471,35 @@
       '</div></div>';
   }
 
+  function renderTargetModal() {
+    const ui = state.targetUi;
+    if (!ui || !ui.open) return "";
+    const raw = targetRawUrl();
+    const configured = targetIsConfigured(raw);
+    const href = configured && /^https?:\/\//i.test(raw) ? raw : "";
+    const value = ui.value === undefined || ui.value === null ? "" : String(ui.value);
+    const current = configured
+      ? '<strong class="target-current-value">' + esc(raw) + '</strong>' + (href ? '<a class="link-btn target-open-link" href="' + esc(href) + '" target="_blank" rel="noopener noreferrer">在新窗口打开 ↗</a>' : "")
+      : '<span class="target-unset-text">尚未配置（当前为示例占位地址）</span>';
+    return '<div class="modal-backdrop" data-modal="target" role="dialog" aria-modal="true" aria-labelledby="target-title">' +
+      '<div class="modal-card target-card">' +
+        '<div class="modal-head"><div class="modal-head-left"><span class="modal-icon modal-icon-blue">◎</span><div><div class="modal-eyebrow modal-eyebrow-blue">目标系统 · 本机配置</div><div class="modal-title" id="target-title">配置目标地址</div></div></div>' + chip(configured ? "已配置" : "未配置", configured ? "green" : "neutral") + '</div>' +
+        '<div class="modal-body target-body">' +
+          '<p class="target-copy">只读模拟与常驻活跃会从这里登录目标系统；调整目标地址不会改变账号、宏或动作资产。</p>' +
+          '<div class="target-current"><span class="tiny soft">当前生效</span><div class="target-current-row">' + current + '</div></div>' +
+          '<div class="target-field"><label class="target-label" for="target-url-input">目标系统地址</label>' +
+            '<input id="target-url-input" class="target-url-input" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="2048" placeholder="https://your-target-system.example.com/" value="' + esc(value) + '" data-target-url-input="true" aria-describedby="target-url-help target-url-error" aria-invalid="' + (ui.error ? "true" : "false") + '"' + (ui.busy ? " disabled" : "") + ' data-autofocus>' +
+            '<div class="target-help" id="target-url-help">仅支持 http:// 或 https://，地址中不能包含账号密码；不能使用示例占位域名。</div>' +
+            '<div class="target-error' + (ui.error ? "" : " hidden") + '" id="target-url-error" role="alert">' + esc(ui.error || "") + '</div>' +
+          '</div>' +
+          '<div class="target-note">' + dot("blue") + '<span>保存后写入本机 <code>config.local.json</code>，并立即用于后续新建的浏览器会话；已有浏览器会话会关闭。存在运行中的任务时需先停止。</span></div>' +
+        '</div>' +
+        '<div class="modal-actions confirm-actions"><button type="button" class="secondary-btn modal-btn" data-action="rc-close-target"' + (ui.busy ? " disabled" : "") + '>取消</button><button type="button" class="primary-btn modal-btn" data-action="rc-save-target"' + (ui.busy ? " disabled" : "") + '>' + (ui.busy ? "正在保存…" : "保存目标地址") + '</button></div>' +
+      '</div></div>';
+  }
+
   // make drawer renderer available to existing renderModals via wrapper
-  window.renderModals = function renderModalsV4() {
-    return renderExceptionModal() + renderRunConfirmModal() + renderPresetNameModal() + renderLeavePromptModal() + renderMacroDetailModal() + renderAccountsDrawer() + (state.cardConfigUi && state.cardConfigUi.open ? renderCardConfigDrawer() : "") + (state.concurrencyUi && state.concurrencyUi.open ? renderConcurrencyModal() : "") + (state.diagnosticsUi && state.diagnosticsUi.open ? renderDiagnosticsModal() : "") + renderResidentConfirmModal() + renderUpdateModal();
+  window.renderModals = function renderModalsV4() {    return renderExceptionModal() + renderRunConfirmModal() + renderPresetNameModal() + renderLeavePromptModal() + renderMacroDetailModal() + renderAccountsDrawer() + (state.cardConfigUi && state.cardConfigUi.open ? renderCardConfigDrawer() : "") + (state.concurrencyUi && state.concurrencyUi.open ? renderConcurrencyModal() : "") + (state.diagnosticsUi && state.diagnosticsUi.open ? renderDiagnosticsModal() : "") + (state.targetUi && state.targetUi.open ? renderTargetModal() : "") + renderResidentConfirmModal() + renderUpdateModal();
   };
 
   // Placeholder assigned in part 2
@@ -2458,18 +2540,24 @@
     const top = snap && Array.isArray(snap.modules) ? snap.modules : [];
     const config = snap && snap.config && typeof snap.config === "object" ? snap.config : (run.config && typeof run.config === "object" ? run.config : {});
     const cfgModules = Array.isArray(config.modules) ? config.modules : [];
+    const moduleIdsOf = (a) => {
+      if (!a) return [];
+      if (Array.isArray(a.moduleIds) && a.moduleIds.length) return a.moduleIds.filter(Boolean);
+      if (Array.isArray(a.modules) && a.modules.length) return a.modules.map((m) => m && (m.moduleId || m.id)).filter(Boolean);
+      return a.moduleId ? [a.moduleId] : [];
+    };
     const ids = [];
     const addId = (id) => { if (id && !ids.includes(id)) ids.push(id); };
     cfgModules.forEach((m) => addId(m && (m.moduleId || m.id)));
     top.forEach((m) => addId(m && (m.moduleId || m.id)));
-    accounts.forEach((a) => addId(a && a.moduleId));
+    accounts.forEach((a) => moduleIdsOf(a).forEach(addId));
     const defsOrder = moduleDefs().map((d) => d.id);
     ids.sort((a, b) => { const ai = defsOrder.indexOf(a), bi = defsOrder.indexOf(b); return (ai < 0 ? 99 : ai) - (bi < 0 ? 99 : bi); });
     return ids.map((id) => {
       const cfgM = cfgModules.find((m) => m && (m.moduleId || m.id) === id) || {};
       const topM = top.find((m) => m && (m.moduleId || m.id) === id) || null;
       const def = moduleDef(id);
-      const list = accounts.filter((a) => a && a.moduleId === id);
+      const list = accounts.filter((a) => moduleIdsOf(a).includes(id));
       let concurrency = 0;
       if (Number.isFinite(Number(cfgM.concurrency))) concurrency = Number(cfgM.concurrency);
       else if (topM && Number.isFinite(Number(topM.concurrency))) concurrency = Number(topM.concurrency);
@@ -2537,7 +2625,10 @@
       const action = needs
         ? '<button type="button" class="secondary-btn small-btn" data-action="rc-resident-resume-account" data-value="' + esc(account.userId) + '"' + (state.busy || !["running", "paused"].includes(run.status) ? " disabled" : "") + '>恢复账号</button>'
         : '<span class="resident-row-dash">—</span>';
-      const moduleName = account.moduleName || (moduleDef(account.moduleId) && moduleDef(account.moduleId).name) || (account.moduleId ? account.moduleId : "未归属");
+      const multiNames = Array.isArray(account.moduleNames) && account.moduleNames.length
+        ? account.moduleNames.filter(Boolean).join(" / ")
+        : (Array.isArray(account.modules) && account.modules.length ? account.modules.map((m) => m && (m.moduleName || (moduleDef(m.moduleId) || {}).name || m.moduleId)).filter(Boolean).join(" / ") : "");
+      const moduleName = multiNames || account.moduleName || (moduleDef(account.moduleId) && moduleDef(account.moduleId).name) || (account.moduleId ? account.moduleId : "未归属");
       return '<div class="resident-account-row' + (needs ? " needs-attention" : "") + '">' +
         '<div class="resident-acct-cell"><span class="resident-avatar" aria-hidden="true">' + esc(initial) + '</span><div class="resident-acct-copy"><div class="resident-acct-name">' + esc(name) + '</div><div class="resident-acct-sub">' + esc((account.role || "未指定角色") + " · " + (account.userId || "")) + '</div></div></div>' +
         '<div class="resident-module-cell"><span class="chip neutral resident-module-chip">' + esc(moduleName) + '</span></div>' +
@@ -2549,7 +2640,7 @@
       '</div>';
     }).join("");
     const panel = '<section class="resident-panel">' +
-      '<div class="resident-panel-head"><div class="resident-panel-title"><span>常驻账号</span>' + chip(fmtCount(count) + " 个账号", "neutral") + chip(sourceLabel, "blue") + '</div><div class="resident-panel-note">' + (needsCount > 0 ? '<span class="red-text">' + fmtCount(needsCount) + ' 个账号需处理</span><span class="soft"> · 其余 ' + fmtCount(Math.max(0, count - needsCount)) + ' 个继续轮播；恢复后回到原所属模块重新计时</span>' : '<span class="soft">每个账号独立随机 29–31 分钟轮询 · 点击操作列可恢复需处理账号</span>') + '</div></div>' +
+      '<div class="resident-panel-head"><div class="resident-panel-title"><span>常驻账号</span>' + chip(fmtCount(count) + " 个账号", "neutral") + chip(sourceLabel, "blue") + '</div><div class="resident-panel-note">' + (needsCount > 0 ? '<span class="red-text">' + fmtCount(needsCount) + ' 个账号需处理</span><span class="soft"> · 其余 ' + fmtCount(Math.max(0, count - needsCount)) + ' 个继续轮播；恢复后回到所属模块轮播重新计时</span>' : '<span class="soft">每个账号独立随机 29–31 分钟轮询 · 点击操作列可恢复需处理账号</span>') + '</div></div>' +
       '<div class="resident-table-wrap"><div class="resident-table-head"><span>账号</span><span>模块</span><span>状态</span><span>下次活动倒计时</span><span>最近活动</span><span>累计</span><span>操作</span></div>' +
       '<div class="resident-accounts-list">' + (rows || '<div class="empty-note">该常驻任务暂无账号记录。</div>') + '</div></div>' +
       '<div class="resident-panel-foot"><span>每个账号独立随机 29–31 分钟；瞬时失败只记该轮，需处理账号不自动重试挑战；倒计时归零且模块并发有余额时执行所属模块内随机宏。</span><a class="text-link" href="/audit">完整活动时间线见运行审计 ›</a></div>' +
@@ -2692,7 +2783,8 @@
         const allowed = new Set(moduleMacroIds(def, "resident"));
         return { moduleId: sm.moduleId, macroIds: (entry.macroIds || []).filter((id) => allowed.has(id)), concurrency: entry.concurrency };
       });
-      const count = smods.reduce((sum, sm) => sum + Number(sm.userCount || 0), 0);
+      const sampleIds = collectModuleAccounts(smods.map((sm) => ({ userIds: sm.userIds || [] })));
+      const count = sampleIds.size > 0 ? sampleIds.size : smods.reduce((sum, sm) => sum + Number(sm.userCount || 0), 0);
       const macroCount = modules.reduce((sum, m) => sum + m.macroIds.length, 0);
       return { payload: { accountSource: "daily-sample", dailyRunId: sample.id, modules }, count, macroCount, source: "daily-sample" };
     }
@@ -2857,6 +2949,7 @@
     if (backdrop && backdrop.dataset.modal === "resident-resume") { cancelResumeAccount(); return; }
     if (backdrop && backdrop.dataset.modal === "concurrency") { closeConcurrencyModal(); return; }
     if (backdrop && backdrop.dataset.modal === "diagnostics") { closeDiagnosticsModal(); return; }
+    if (backdrop && backdrop.dataset.modal === "target") { closeTargetModal(); return; }
     if (backdrop && backdrop.dataset.modal === "update") { closeUpdateModal(); return; }
     const target = element.closest("[data-action]");
     if (!target) return;
@@ -2936,6 +3029,9 @@
     if (action === "rc-update-cancel") { cancelUpdateDownload(); return; }
     if (action === "rc-update-install") { installUpdate(); return; }
     if (action === "rc-update-check") { manualCheckForUpdates(); return; }
+    if (action === "rc-open-target") { openTargetModal(); return; }
+    if (action === "rc-close-target") { closeTargetModal(); return; }
+    if (action === "rc-save-target") { saveTargetUrl(); return; }
     if (action === "rc-open-diagnostics") { openDiagnosticsModal(); return; }
     if (action === "rc-close-diagnostics") { closeDiagnosticsModal(); return; }
     if (action === "rc-refresh-diagnostics") { loadDiagnostics(); return; }
@@ -2953,6 +3049,15 @@
     if (target.id === "cfg-module-macro-search") { state.cardConfigUi.moduleMacroSearch = target.value; render(); return; }
     if (target.id === "cfg-account-search") { state.cardConfigUi.accountSearch = target.value; render(); return; }
     if (target.id === "concurrency-input") { state.concurrencyUi.value = target.value; state.concurrencyUi.error = ""; updateConcurrencyValidationDom(); return; }
+    if (target.id === "target-url-input" && state.targetUi && state.targetUi.open) {
+      state.targetUi.value = target.value;
+      if (state.targetUi.error) {
+        state.targetUi.error = ""; target.setAttribute("aria-invalid", "false");
+        const errorEl = typeof $ === "function" ? $("#target-url-error") : null;
+        if (errorEl) { errorEl.textContent = ""; errorEl.classList.add("hidden"); }
+      }
+      return;
+    }
   });
   document.addEventListener("change", function (event) {
     const target = event.target;
@@ -3009,12 +3114,14 @@
         }).catch(() => { /* fall back to the browser paste event if available */ });
       }
     }
+    if (event.key === "Enter" && event.target instanceof HTMLInputElement && event.target.id === "target-url-input" && state.targetUi && state.targetUi.open) { event.preventDefault(); event.stopPropagation(); saveTargetUrl(); return; }
     if (event.key === "Enter" && event.target instanceof HTMLInputElement && event.target.id === "concurrency-input" && state.concurrencyUi && state.concurrencyUi.open) { event.preventDefault(); event.stopPropagation(); saveConcurrency(); return; }
     if (event.key === "Enter" && event.target instanceof HTMLInputElement && ui && ui.open) {
       if (event.target.dataset.moduleAccountCount) { event.preventDefault(); event.stopPropagation(); setDraftAccountCount(event.target.dataset.moduleAccountCount, event.target.value); return; }
       if (event.target.dataset.moduleConcurrency) { event.preventDefault(); event.stopPropagation(); setDraftConcurrencyValue(event.target.dataset.moduleConcurrency, event.target.value); return; }
     }
     if (event.key === "Escape") {
+      if (state.targetUi && state.targetUi.open) { event.preventDefault(); event.stopPropagation(); closeTargetModal(); return; }
       if (state.updateUi && state.updateUi.modalOpen) { event.preventDefault(); event.stopPropagation(); if (!isUpdateInstalling(state.updateUi) && state.updateUi.busyAction !== "install") closeUpdateModal(); return; }
       if (state.diagnosticsUi && state.diagnosticsUi.open) { event.preventDefault(); event.stopPropagation(); closeDiagnosticsModal(); return; }
       if (state.concurrencyUi && state.concurrencyUi.open) { event.preventDefault(); event.stopPropagation(); closeConcurrencyModal(); return; }
@@ -3467,7 +3574,8 @@
     concurrencyValue: concurrencyValue, renderConcurrencyModal: renderConcurrencyModal, renderDiagnosticsModal: renderDiagnosticsModal, renderDiagnosticsBody: renderDiagnosticsBody,
     ensureCardConfigs: ensureCardConfigs, syncModuleAccountsIntoConfigs: syncModuleAccountsIntoConfigs,
     moduleDefs: moduleDefs, moduleDef: moduleDef, moduleLimits: moduleLimits, moduleTotals: moduleTotals, moduleMacroIds: moduleMacroIds, moduleReviewMacroIds: moduleReviewMacroIds, moduleGroups: moduleGroups,
-    accountPool: accountPool, accountIdsPool: accountIdsPool, loadModuleAccounts: loadModuleAccounts, rawAccounts: rawAccounts,
+    accountPool: accountPool, accountIdsPool: accountIdsPool, loadModuleAccounts: loadModuleAccounts, rawAccounts: rawAccounts, collectModuleAccounts: collectModuleAccounts, countModuleAccounts: countModuleAccounts,
+    targetIsConfigured: targetIsConfigured, validateTargetInput: validateTargetInput, openTargetModal: openTargetModal, closeTargetModal: closeTargetModal, saveTargetUrl: saveTargetUrl, renderTargetModal: renderTargetModal,
     extractSampleModules: extractSampleModules, currentSampleModules: currentSampleModules, ensureDailySampleDetail: ensureDailySampleDetail, syncDraftWithSample: syncDraftWithSample,
     normalizeModules: normalizeModules, orderedDraftEntries: orderedDraftEntries,
     buildResidentRequest: buildResidentRequest, launchResident: launchResident, requestStartResident: requestStartResident, launchRun: launchRunV4,

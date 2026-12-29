@@ -105,7 +105,7 @@ function createHarness(options = {}) {
   };
   const document = { addEventListener() {}, querySelector() { return null; }, activeElement: null, title: "", createElement() { return { style: {}, select() {}, remove() {}, classList: { add() {}, remove() {}, toggle() {} } }; }, body: { appendChild() {} }, execCommand() { return false; } };
   const context = {
-    console, state, document, localStorage: { getItem: (key) => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, String(value)), removeItem: (key) => storage.delete(key) },
+    console, URL, state, document, localStorage: { getItem: (key) => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, String(value)), removeItem: (key) => storage.delete(key) },
     CSS: { escape: (value) => String(value) }, setTimeout, clearTimeout, clearInterval, setInterval, TextEncoder, Blob, btoa: (binary) => Buffer.from(binary, "binary").toString("base64"),
     addEventListener() {}, scrollTo() {}, navigator: {}, location: { pathname: "/" },
     LAYER_COLORS: ["#0071E3", "#4B9AF0", "#7CB7F7", "#A9CFFA", "#C9E0FA", "#D9D9DE"],
@@ -326,7 +326,7 @@ test("daily drawer renders four modules, review badges and quota summary; cancel
   assert.ok(rc.cardReady("daily"));
 });
 
-test("daily validation enforces unique account ownership, per-module N and both 64 caps", async () => {
+test("daily validation allows shared accounts, enforces per-module N and unique 64 pool caps", async () => {
   const { rc, state, toasts } = createHarness();
   const draft = draftFor(rc, "daily");
   assert.equal(rc.cfgProblem(draft, "daily"), "");
@@ -334,9 +334,9 @@ test("daily validation enforces unique account ownership, per-module N and both 
   const cls = draft.modules[1];
   const originalDraft = clone(draft);
 
-  const dup = clone(draft);
-  dup.modules[1].userIds = dup.modules[1].userIds.concat([dup.modules[0].userIds[0]]);
-  assert.match(rc.cfgProblem(dup, "daily"), /同一账号只能属于一个模块/);
+  const shared = clone(draft);
+  shared.modules[1].userIds = shared.modules[1].userIds.concat([shared.modules[0].userIds[0]]);
+  assert.equal(rc.cfgProblem(shared, "daily"), "", "the same account may belong to multiple modules");
 
   const noMacro = clone(draft);
   noMacro.modules[0].macroIds = [];
@@ -353,13 +353,16 @@ test("daily validation enforces unique account ownership, per-module N and both 
   const overAccounts = clone(draft);
   const pool = Array.from({ length: 68 }, (_, i) => "u" + i);
   overAccounts.modules.forEach((m, i) => { m.userIds = pool.slice(i * 17, (i + 1) * 17); m.concurrency = 2; m.enabled = true; });
-  assert.match(rc.cfgProblem(overAccounts, "daily"), /日常账号人数合计 68 人，超过上限 64/);
+  assert.match(rc.cfgProblem(overAccounts, "daily"), /日常账号池合计 68 人（按去重账号计），超过上限 64/);
 
   // 64 accounts is the largest valid selection; per-module N can then sum to at most 64
   const maxed = clone(draft);
   const pool64 = Array.from({ length: 64 }, (_, i) => "u" + i);
   maxed.modules.forEach((m, i) => { m.userIds = pool64.slice(i * 16, (i + 1) * 16); m.concurrency = 16; m.enabled = true; });
   assert.equal(rc.cfgProblem(maxed, "daily"), "");
+  const allShared = clone(maxed);
+  allShared.modules.forEach((m) => { m.userIds = pool64.slice(); });
+  assert.equal(rc.cfgProblem(allShared, "daily"), "", "overlapping memberships count once toward the 64-account pool");
   maxed.modules[3].concurrency = 17;
   assert.match(rc.cfgProblem(maxed, "daily"), /并发 N 不能超过该模块账号人数 16/);
 
@@ -368,18 +371,13 @@ test("daily validation enforces unique account ownership, per-module N and both 
   const firstId = draftModules[0].userIds[0];
   const clsBefore = draftModules[1].userIds.length;
   rc.toggleDraftAccount(draftModules[1].moduleId, firstId);
-  assert.equal(draftModules[1].userIds.length, clsBefore, "account owned by another module cannot be duplicated");
-  assert.equal(draftModules[1].userIds.includes(firstId), false);
-  assert.ok(toasts.some((t) => /已属于「模块 A」/.test(t.message)));
-  const totalBefore = draftModules.reduce((sum, m) => sum + m.userIds.length, 0);
-  rc.toggleDraftAccount(draftModules[0].moduleId, firstId);
-  assert.equal(draftModules[0].userIds.includes(firstId), false);
-  rc.toggleDraftAccount(draftModules[1].moduleId, firstId);
+  assert.equal(draftModules[1].userIds.length, clsBefore + 1, "account owned by another module can also join this module");
   assert.equal(draftModules[1].userIds.includes(firstId), true);
-  const all = draftModules.flatMap((m) => m.userIds);
-  assert.equal(new Set(all).size, all.length);
-  assert.equal(all.length, totalBefore);
+  assert.equal(toasts.some((t) => /只能属于一个模块/.test(t.message)), false);
+  assert.equal(rc.moduleTotals(state.cardConfigUi.draft, "daily").accounts, 32, "shared accounts count once in the pool");
   assert.equal(rc.cfgProblem(state.cardConfigUi.draft, "daily"), "");
+  rc.toggleDraftAccount(draftModules[1].moduleId, firstId);
+  assert.equal(draftModules[1].userIds.includes(firstId), false);
   assert.deepEqual(JSON.parse(JSON.stringify(state.cardConfigUi.draft)), JSON.parse(JSON.stringify(Object.assign({}, state.cardConfigUi.draft, { modules: draftModules }))));
   rc.closeCardConfigDrawer();
   assert.equal(rc.cfgProblem(originalDraft, "daily"), "");
@@ -482,6 +480,27 @@ test("payloads: daily sends modules only; write keeps legacy payload and confirm
   const order = ["新增/创建/复制/添加 61", "修改/保存/扩展 23", "修订/升版 23", "检出/检入/取消检出", "删除/移除/解除关联 43"];
   let last = -1;
   for (const item of order) { const at = fullHtml.indexOf(item); assert.ok(at > last, item); last = at; }
+});
+
+test("shared module accounts stay in run payloads while totals count unique accounts once", () => {
+  const { rc, state, window: win } = createHarness();
+  const dailyShared = state.cardConfig.daily.modules[0].userIds[0];
+  state.cardConfig.daily.modules[1].userIds = state.cardConfig.daily.modules[1].userIds.concat([dailyShared]);
+  assert.equal(rc.cfgProblem(state.cardConfig.daily, "daily"), "");
+  assert.equal(rc.moduleTotals(state.cardConfig.daily, "daily").accounts, 32, "shared account counts once");
+  const daily = win.buildRunRequest({});
+  assert.ok(daily.modules[1].userIds.includes(dailyShared), "each module keeps its own account membership in the payload");
+  assert.equal(new Set(daily.modules.flatMap((m) => m.userIds)).size, 32);
+
+  const residentShared = state.cardConfig.resident.modules[0].userIds[0];
+  state.cardConfig.resident.modules[1].userIds = state.cardConfig.resident.modules[1].userIds.concat([residentShared]);
+  assert.equal(rc.cfgProblem(state.cardConfig.resident, "resident"), "");
+  assert.equal(rc.moduleTotals(state.cardConfig.resident, "resident").accounts, 15);
+  const resident = rc.buildResidentRequest();
+  assert.ok(resident);
+  assert.equal(resident.count, 15, "resident request counts unique participants");
+  assert.ok(resident.payload.modules[1].userIds.includes(residentShared));
+  assert.equal(new Set(resident.payload.modules.flatMap((m) => m.userIds)).size, 15);
 });
 
 test("real catalog without resident-active scenario still enables resident card, settings and start button", () => {
@@ -760,11 +779,11 @@ test("resident running panel shows module concurrency summary, module column, co
   assert.match(resume, /data-action="rc-cancel-resume-account" data-autofocus/);
 });
 
-test("resident custom drawer blocks duplicate ownership, expands account picker and validates caps", async () => {
+test("resident custom drawer shares accounts across modules, expands picker and validates caps", async () => {
   const { rc, state, toasts } = createHarness();
   await rc.openCardConfigDrawer("resident");
   let html = rc.renderCardConfigDrawer();
-  for (const text of ["配置常驻模块", "沿用日常样本", "自定义分配", "自定义分配账号 · 15 人", "每账号仅属 1 个模块", "按模块配置并发与宏", "账号池 15 / 64 人", "在线账号与全局槽", "自动匹配", "全局在线槽 ≥15", "原设置 15，停止常驻后恢复", "29–31 分钟"]) assert.ok(html.includes(text), text);
+  for (const text of ["配置常驻模块", "沿用日常样本", "自定义分配", "自定义分配账号 · 15 人", "同一账号可跨模块", "按模块配置并发与宏", "账号池 15 / 64 人", "在线账号与全局槽", "自动匹配", "全局在线槽 ≥15", "原设置 15，停止常驻后恢复", "29–31 分钟"]) assert.ok(html.includes(text), text);
   assert.match(html, /data-action="cfg-open-module-accounts" data-value="module_a"/);
   assert.match(html, /<span>账号人数<\/span>/);
   assert.match(html, /data-module-account-count="module_a"/);
@@ -775,43 +794,38 @@ test("resident custom drawer blocks duplicate ownership, expands account picker 
   html = rc.renderCardConfigDrawer();
   assert.match(html, /指定账号 · 模块 A/);
   assert.match(html, /data-action="cfg-toggle-account" data-module="module_a" data-value="user-02"/);
-  assert.match(html, /已属 模块 B/);
-  assert.match(html, /cfg-account-row owned/);
+  assert.equal(/cfg-account-row owned|已属 模块 B/.test(html), false, "accounts are not marked as owned by another module");
   rc.toggleDraftAccount("module_a", "user-02");
-  assert.equal(modules[0].userIds.includes("user-02"), false);
-  assert.ok(toasts.some((t) => /已属于「模块 B」/.test(t.message)));
+  assert.equal(modules[0].userIds.includes("user-02"), true, "an account may be reused by another module");
+  rc.toggleDraftAccount("module_d", "user-02");
+  assert.equal(modules[3].userIds.includes("user-02"), true, "the same account may join several modules");
+  assert.equal(rc.moduleTotals(state.cardConfigUi.draft, "resident").accounts, new Set(modules.flatMap((m) => m.userIds)).size, "pool count is deduplicated");
+  assert.equal(modules[1].userIds.includes("user-02"), true, "the original module keeps its account");
   const ownedBefore = modules[0].userIds.length;
   rc.toggleDraftAccount("module_a", "user-05");
   assert.equal(modules[0].userIds.length, ownedBefore - 1);
   assert.equal(modules[0].userIds.includes("user-05"), false);
-  rc.toggleDraftAccount("module_d", "user-02");
-  assert.equal(modules[3].userIds.includes("user-02"), false, "user-02 is already owned by classification");
-  rc.toggleDraftAccount("module_b", "user-02");
-  assert.equal(modules[1].userIds.includes("user-02"), false);
-  rc.toggleDraftAccount("module_a", "user-02");
-  assert.equal(modules[0].userIds.includes("user-02"), true);
-  const flat = modules.flatMap((m) => m.userIds);
-  assert.equal(new Set(flat).size, flat.length);
   rc.toggleDraftAccount("module_a", "user-x1");
   assert.equal(modules[0].userIds.includes("user-x1"), false);
   assert.ok(toasts.some((t) => /不存在/.test(t.message)));
 
-  // pool cap 64: fill 16 each, then adding one more is rejected
+  // pool cap 64 is unique accounts: fill 16 each, adding a brand-new account is rejected but reusing one is allowed
   const pool = Array.from({ length: 70 }, (_, i) => "user-" + String(i + 1).padStart(2, "0"));
   modules.forEach((m, i) => { m.userIds = pool.slice(i * 16, (i + 1) * 16); m.concurrency = 2; m.enabled = true; });
-  const total64 = modules.reduce((sum, m) => sum + m.userIds.length, 0);
-  assert.equal(total64, 64);
+  const totalUnique = new Set(modules.flatMap((m) => m.userIds)).size;
+  assert.equal(totalUnique, 64);
   rc.toggleDraftAccount("module_a", "user-65");
   assert.equal(modules[0].userIds.includes("user-65"), false);
   assert.ok(toasts.some((t) => /最多 64 人/.test(t.message)));
+  rc.toggleDraftAccount("module_b", "user-01");
+  assert.equal(modules[1].userIds.includes("user-01"), true, "an account already in the shared pool can join another module without increasing the unique count");
+  assert.equal(new Set(modules.flatMap((m) => m.userIds)).size, 64);
   // concurrency stepper stays within account count and 64
   modules[0].concurrency = 16;
   rc.adjustDraftConcurrency("module_a", 1);
   assert.equal(modules[0].concurrency, 16);
   rc.adjustDraftConcurrency("module_a", -1);
   assert.equal(modules[0].concurrency, 15);
-  rc.toggleDraftAccount("module_b", "user-01");
-  assert.equal(modules[1].userIds.includes("user-01"), false);
   rc.closeCardConfigDrawer();
 
   // sample tab without a daily run shows a warning and blocks apply
@@ -825,7 +839,7 @@ test("resident custom drawer blocks duplicate ownership, expands account picker 
   rc.closeCardConfigDrawer();
 });
 
-test("manual account selection keeps ownership, clamps concurrency and excludes empty modules", async () => {
+test("manual account selection shares accounts, clamps concurrency and excludes empty modules", async () => {
   const { rc, state, window: win } = createHarness();
   await rc.openCardConfigDrawer("daily");
   const draft = state.cardConfigUi.draft;
@@ -834,12 +848,13 @@ test("manual account selection keeps ownership, clamps concurrency and excludes 
   assert.equal(base.concurrency, 3);
   rc.adjustDraftAccountCount("module_a", 1);
   assert.equal(base.userIds.length, 9);
-  assert.equal(base.userIds[8], "user-33", "stepper + fills the first unused account in pool order");
+  assert.equal(base.userIds[8], "user-02", "stepper + fills the first available account in pool order, including shared accounts");
   assert.equal(base.concurrency, 3, "increasing accounts preserves concurrency");
   assert.equal(rc.setDraftConcurrencyValue("module_a", "8"), true);
   for (let i = 0; i < 4; i += 1) rc.toggleDraftAccount("module_a", base.userIds[base.userIds.length - 1]);
   assert.equal(base.userIds.length, 5);
   assert.equal(base.concurrency, 5, "manual removal clamps concurrency to account count");
+  assert.equal(draft.modules[1].userIds.includes("user-02"), true, "the other module keeps its shared account");
   rc.toggleDraftAccount("module_a", "user-33");
   assert.ok(base.userIds.includes("user-33"), "explicit selection can add a freed account");
   assert.equal(new Set(draft.modules.flatMap((m) => m.userIds)).size, 30);
@@ -881,18 +896,18 @@ test("account count stepper respects the available account pool when the 64 cap 
   const base = draft.modules[0];
   assert.equal(base.userIds.length, 5);
   assert.equal(draft.modules.reduce((sum, m) => sum + m.userIds.length, 0), 20);
-  assert.equal(rc.draftModuleMaxAccountCount("module_a"), 5);
-  const before = Array.from(base.userIds);
+  assert.equal(rc.draftModuleMaxAccountCount("module_a"), 20, "any account in the pool can join this module");
   rc.adjustDraftAccountCount("module_a", 1);
-  assert.deepEqual(Array.from(base.userIds), before);
-  assert.ok(toasts.some((t) => /没有更多可用账号/.test(t.message)), "stepper + explains the exhausted pool");
+  assert.equal(base.userIds.length, 6);
+  assert.equal(base.userIds[5], "user-02", "stepper + fills shared accounts from the pool in order");
+  assert.equal(rc.moduleTotals(draft, "daily").accounts, 20, "shared accounts do not grow the unique pool");
   assert.equal(rc.setDraftAccountCount("module_a", "4"), true);
   assert.equal(base.userIds.length, 4);
-  assert.equal(rc.draftModuleMaxAccountCount("module_a"), 5);
+  assert.equal(rc.draftModuleMaxAccountCount("module_a"), 20);
   assert.equal(rc.setDraftAccountCount("module_a", "5"), true);
-  assert.equal(base.userIds.length, 5, "raising the count refills from the freed account in pool order");
-  assert.deepEqual(Array.from(base.userIds), ["user-01", "user-05", "user-09", "user-13", "user-17"]);
-  assert.equal(new Set(draft.modules.flatMap((m) => m.userIds)).size, 20);
+  assert.equal(base.userIds.length, 5, "raising the count refills from the shared pool in order");
+  assert.deepEqual(Array.from(base.userIds), ["user-01", "user-05", "user-09", "user-13", "user-02"]);
+  assert.equal(new Set(draft.modules.flatMap((m) => m.userIds)).size, 19, "shrinking drops only accounts not shared elsewhere");
   rc.closeCardConfigDrawer();
 });
 
@@ -969,10 +984,10 @@ test("module account panel exposes Excel upload, paste toggle and hidden file in
   assert.match(html, /data-action="cfg-module-accounts-paste-toggle" data-value="module_a"[^>]*aria-expanded="false"[^>]*>粘贴名单<\/button>/);
   assert.match(html, /<input id="cfg-module-accounts-upload-input"[^>]*type="file"[^>]*accept="\.xlsx,\.xls,\.csv,\.tsv"/);
   assert.match(html, /class="sr-only cfg-account-file-input"/);
-  assert.match(html, /按账号或姓名批量选中本模块账号；已属其他模块的账号会跳过。/);
+  assert.match(html, /按账号或姓名批量选中本模块账号；其他模块的账号选择不受影响。/);
   assert.equal((html.match(/class="cfg-account-row/g) || []).length, 70);
   assert.match(html, /data-action="cfg-toggle-account" data-module="module_a" data-value="user-02"/);
-  assert.match(html, /已属 模块 B/);
+  assert.doesNotMatch(html, /已属 模块 B|cfg-account-row owned/);
   rc.toggleModuleAccountPasteEditor("module_a");
   assert.equal(state.cardConfigUi.accountPasteModuleId, "module_a");
   assert.equal(state.focusRequest, "#cfg-account-paste-input");
@@ -998,7 +1013,7 @@ test("module account panel exposes Excel upload, paste toggle and hidden file in
   rc.closeCardConfigDrawer();
 });
 
-test("match result replaces only the current module, counts owned/unavailable/unmatched and undo restores", async () => {
+test("match result replaces only the current module, allows shared accounts and undo restores", async () => {
   const { rc, state, window: win } = createHarness();
   await rc.openCardConfigDrawer("daily");
   state.cardConfigUi.accountModuleId = "module_a"; state.cardConfigUi.macroModuleId = "";
@@ -1009,9 +1024,9 @@ test("match result replaces only the current module, counts owned/unavailable/un
   const result = { matchedUserIds: ["user-33", "user-02", "user-x1", "user-01"], matchedCount: 4, rowCount: 7, duplicateCount: 1, ambiguousCount: 2, missingCount: 1 };
   const applied = rc.applyModuleAccountMatchResult("module_a", result, { source: "paste" });
   assert.equal(applied, true);
-  assert.deepEqual(Array.from(base.userIds), ["user-33", "user-01"]);
+  assert.deepEqual(Array.from(base.userIds), ["user-33", "user-02", "user-01"]);
   assert.equal(base.enabled, true);
-  assert.equal(base.concurrency, 2, "concurrency is clamped to min(old N, available count)");
+  assert.equal(base.concurrency, 3, "concurrency is clamped to min(old N, available count)");
   assert.deepEqual(JSON.parse(JSON.stringify(draft.modules.slice(1).map((m) => m.userIds))), otherBefore, "other modules are untouched");
   assert.deepEqual(Array.from(base.macroIds), Array.from(rc.moduleMacroIds(rc.moduleDef("module_a"), "daily")), "macros are untouched");
   assert.equal(state.cardConfigUi.accountBatchUndo.moduleId, "module_a");
@@ -1021,8 +1036,8 @@ test("match result replaces only the current module, counts owned/unavailable/un
   const info = state.cardConfigUi.accountBatchResult;
   assert.equal(info.source, "paste");
   assert.equal(info.label, "粘贴名单");
-  assert.equal(info.selectedCount, 2);
-  assert.equal(info.ownedCount, 1);
+  assert.equal(info.selectedCount, 3);
+  assert.equal(info.ownedCount, 0);
   assert.equal(info.unavailableCount, 1);
   assert.equal(info.missingCount, 1);
   assert.equal(info.ambiguousCount, 2);
@@ -1036,22 +1051,23 @@ test("match result replaces only the current module, counts owned/unavailable/un
   let html = win.renderCardConfigDrawer();
   assert.match(html, /data-account-batch-result="paste"/);
   assert.match(html, /class="cfg-batch-source">粘贴名单<\/strong>/);
-  assert.match(html, /已匹配并选中 2 人/);
-  assert.match(html, /已属其他模块 1 人/);
+  assert.match(html, /已匹配并选中 3 人/);
+  assert.doesNotMatch(html, /已属其他模块/);
   assert.match(html, /未匹配 4 人/);
   assert.match(html, /title="未找到 1 人 · 姓名重复 2 人 · 不可用 1 人"/);
   assert.match(html, /撤销本次批量选择/);
   assert.equal(/data-action="cfg-module-accounts-paste-submit"/.test(html), false, "result bar replaces paste area");
   assert.match(html, /已替换本模块草稿选择（原 8 人）；其他模块不受影响，点“应用配置”才生效。/);
-  assert.match(html, /已选 2 人 · 账号池 26 \/ 64/);
-  assert.equal((html.match(/class="cfg-account-row checked/g) || []).length, 2);
+  assert.match(html, /已选 3 人 · 账号池 26 \/ 64/);
+  assert.equal((html.match(/class="cfg-account-row checked/g) || []).length, 3);
   assert.match(html, /class="cfg-account-row checked" data-action="cfg-toggle-account" data-module="module_a" data-value="user-33"/);
+  assert.match(html, /class="cfg-account-row checked" data-action="cfg-toggle-account" data-module="module_a" data-value="user-02"/);
+  assert.doesNotMatch(html, /class="cfg-account-row owned"/);
   assert.match(html, /class="cfg-account-row checked" data-action="cfg-toggle-account" data-module="module_a" data-value="user-01"/);
-  assert.match(html, /class="cfg-account-row owned" data-action="cfg-toggle-account" data-module="module_a" data-value="user-02"/);
   const baseRow = html.slice(html.indexOf('data-module-row="module_a"'), html.indexOf('data-module-row="module_b"'));
   assert.match(baseRow, /aria-label="模块 A账号人数"/);
-  assert.match(baseRow, /id="cfg-account-count-module_a"[^>]*value="2"[^>]*data-module-account-count="module_a"/);
-  assert.match(baseRow, /id="cfg-concurrency-module_a"[^>]*value="2"[^>]*data-module-concurrency="module_a"/);
+  assert.match(baseRow, /id="cfg-account-count-module_a"[^>]*value="3"[^>]*data-module-account-count="module_a"/);
+  assert.match(baseRow, /id="cfg-concurrency-module_a"[^>]*value="3"[^>]*data-module-concurrency="module_a"/);
   assert.equal(rc.cfgProblem(draft, "daily"), "");
   assert.equal(rc.undoModuleAccountBatch("module_a"), true);
   assert.deepEqual(Array.from(base.userIds), originalBase);
@@ -1063,22 +1079,22 @@ test("match result replaces only the current module, counts owned/unavailable/un
   assert.match(String(state.focusRequest), /cfg-module-accounts-paste-toggle/);
   html = win.renderCardConfigDrawer();
   assert.equal(/data-account-batch-result/.test(html), false);
-  assert.match(html, /按账号或姓名批量选中本模块账号；已属其他模块的账号会跳过。/);
+  assert.match(html, /按账号或姓名批量选中本模块账号；其他模块的账号选择不受影响。/);
   assert.equal((html.match(/class="cfg-account-row checked/g) || []).length, 8);
   // file source result bar and undo focus
   state.cardConfigUi.accountPasteText = "stale";
   const fileApplied = rc.applyModuleAccountMatchResult("module_a", { matchedUserIds: ["user-36", "user-37", "user-04"], matchedCount: 3, rowCount: 5, duplicateCount: 0, ambiguousCount: 1, missingCount: 1 }, { source: "file", filename: "业务账号名单.xlsx" });
   assert.equal(fileApplied, true);
-  assert.deepEqual(Array.from(base.userIds), ["user-36", "user-37"]);
+  assert.deepEqual(Array.from(base.userIds), ["user-36", "user-37", "user-04"]);
   assert.equal(state.cardConfigUi.accountBatchResult.source, "file");
   assert.equal(state.cardConfigUi.accountBatchResult.filename, "业务账号名单.xlsx");
-  assert.equal(state.cardConfigUi.accountBatchResult.ownedCount, 1);
+  assert.equal(state.cardConfigUi.accountBatchResult.ownedCount, 0);
   assert.equal(state.cardConfigUi.accountBatchResult.unmatchedCount, 2);
   assert.equal(state.cardConfigUi.accountPasteText, "");
   html = win.renderCardConfigDrawer();
   assert.match(html, /data-account-batch-result="file"/);
   assert.match(html, /业务账号名单\.xlsx/);
-  assert.match(html, /已属其他模块 1 人/);
+  assert.doesNotMatch(html, /已属其他模块/);
   assert.match(html, /未匹配 2 人/);
   assert.equal(rc.undoModuleAccountBatch("module_a"), true);
   assert.deepEqual(Array.from(base.userIds), originalBase);
@@ -1094,15 +1110,15 @@ test("no available match keeps original selection and reports counts without lea
   const originalIds = Array.from(base.userIds);
   state.cardConfigUi.accountPasteModuleId = "module_a";
   state.cardConfigUi.accountPasteText = "账号\nsecret-password-should-not-echo";
-  const applied = rc.applyModuleAccountMatchResult("module_a", { matchedUserIds: ["user-02", "user-x1"], matchedCount: 2, rowCount: 6, duplicateCount: 1, ambiguousCount: 1, missingCount: 2 }, { source: "paste" });
+  const applied = rc.applyModuleAccountMatchResult("module_a", { matchedUserIds: ["user-x1", "user-x2"], matchedCount: 2, rowCount: 6, duplicateCount: 1, ambiguousCount: 1, missingCount: 2 }, { source: "paste" });
   assert.equal(applied, false);
   assert.deepEqual(Array.from(base.userIds), originalIds);
   assert.equal(base.concurrency, 3);
   assert.equal(base.enabled, true);
   assert.equal(state.cardConfigUi.accountBatchResult, null);
   assert.equal(state.cardConfigUi.accountBatchUndo, null);
-  assert.match(state.cardConfigUi.accountBatchError, /已属其他模块 1 人/);
-  assert.match(state.cardConfigUi.accountBatchError, /不可用 1 人/);
+  assert.doesNotMatch(state.cardConfigUi.accountBatchError, /已属其他模块/);
+  assert.match(state.cardConfigUi.accountBatchError, /不可用 2 人/);
   assert.match(state.cardConfigUi.accountBatchError, /未找到 2 人/);
   assert.match(state.cardConfigUi.accountBatchError, /姓名重复 1 人/);
   assert.match(state.cardConfigUi.accountBatchError, /原选择未改变/);
@@ -1110,7 +1126,7 @@ test("no available match keeps original selection and reports counts without lea
   assert.equal(state.cardConfigUi.accountPasteModuleId, "module_a");
   assert.equal(state.focusRequest, "#cfg-account-paste-input");
   let html = win.renderCardConfigDrawer();
-  assert.match(html, /已属其他模块 1 人/);
+  assert.doesNotMatch(html, /已属其他模块/);
   assert.equal(html.includes("secret-password-should-not-echo"), true, "textarea value is user input, not echoed in error/toast");
   const errorStart = html.indexOf('class="cfg-batch-error"'); const errorEnd = html.indexOf("</div>", errorStart);
   assert.equal(html.slice(errorStart, errorEnd).includes("secret-password-should-not-echo"), false, "error message never echoes pasted content");
@@ -1157,11 +1173,11 @@ test("upload and paste helpers call /api/accounts/match, validate input and keep
   assert.equal(requests[0].body.contentBase64, "AQID");
   assert.equal(state.cardConfigUi.accountBatchBusy, false);
   const base = state.cardConfigUi.draft.modules[0];
-  assert.deepEqual(Array.from(base.userIds), ["user-33"]);
-  assert.equal(base.concurrency, 1);
+  assert.deepEqual(Array.from(base.userIds), ["user-33", "user-02"]);
+  assert.equal(base.concurrency, 2);
   assert.equal(state.cardConfigUi.accountBatchResult.source, "file");
-  assert.equal(state.cardConfigUi.accountBatchResult.selectedCount, 1);
-  assert.equal(state.cardConfigUi.accountBatchResult.ownedCount, 1);
+  assert.equal(state.cardConfigUi.accountBatchResult.selectedCount, 2);
+  assert.equal(state.cardConfigUi.accountBatchResult.ownedCount, 0);
   assert.equal(state.cardConfigUi.accountBatchResult.unavailableCount, 1);
   assert.equal(state.cardConfigUi.accountBatchResult.unmatchedCount, 3);
   assert.equal(rc.undoModuleAccountBatch("module_a"), true);
@@ -1172,8 +1188,8 @@ test("upload and paste helpers call /api/accounts/match, validate input and keep
   assert.equal(requests.length, 2);
   assert.deepEqual(Object.keys(requests[1].body), ["content"]);
   assert.equal(requests[1].body.content, "账号\nuser-33\nuser-34");
-  assert.deepEqual(Array.from(base.userIds), ["user-33"]);
-  assert.equal(base.concurrency, 1);
+  assert.deepEqual(Array.from(base.userIds), ["user-33", "user-02"]);
+  assert.equal(base.concurrency, 2);
   assert.equal(state.cardConfigUi.accountPasteText, "");
   assert.equal(state.cardConfigUi.accountPasteModuleId, "");
   assert.equal(state.cardConfigUi.accountBatchResult.source, "paste");
@@ -1187,7 +1203,7 @@ test("upload and paste helpers call /api/accounts/match, validate input and keep
   assert.equal(state.cardConfigUi.accountPasteText, "FAIL内容");
   assert.equal(state.cardConfigUi.accountPasteModuleId, "module_a");
   assert.equal(state.cardConfigUi.accountBatchError, "名单表头需包含“账号”或“姓名”");
-  assert.deepEqual(Array.from(base.userIds), ["user-33"]);
+  assert.deepEqual(Array.from(base.userIds), ["user-33", "user-02"]);
   assert.equal(state.cardConfigUi.accountBatchResult, null);
   assert.equal(state.cardConfigUi.accountBatchUndo, null);
   assert.equal(state.focusRequest, "#cfg-account-paste-input");
@@ -1580,6 +1596,84 @@ test("auto-update CSS covers chip, banner, modal, progress and manual section wi
   assert.match(cssSource, /\.update-manual-controls \.small-btn[^}]*min-height: 32px/);
   assert.match(cssSource, /\.update-foot-actions \.modal-btn \{[^}]*min-height: 36px/);
 });
+
+test("target URL header chip opens configuration and persists selected address", async () => {
+  const calls = [];
+  const options = {
+    api: async (url, init = {}) => {
+      if (url !== "/api/settings/target") return undefined;
+      const body = JSON.parse(init.body || "{}");
+      calls.push({ method: init.method, body });
+      if (body.targetUrl.includes("blocked")) throw new Error("存在运行中的任务，请先停止当前任务后再修改目标地址");
+      return { targetUrl: body.targetUrl, loginEnabled: true };
+    },
+  };
+  const { rc, state, window: win, toasts } = createHarness(options);
+  win.render = () => {};
+  state.catalog.limits.targetUrl = "https://app.example.invalid/index";
+  let header = rc.renderHeader();
+  assert.match(header, /class="hdr-chip target target-unset" data-action="rc-open-target"/);
+  assert.match(header, /目标地址未配置/);
+  assert.match(header, /去配置 ›/);
+  assert.doesNotMatch(header, /target-chip-open/);
+  assert.equal(rc.targetIsConfigured(), false);
+
+  rc.openTargetModal();
+  assert.equal(state.targetUi.open, true);
+  assert.equal(state.targetUi.value, "", "placeholder target is not prefilled as a real address");
+  let modal = rc.renderTargetModal();
+  assert.match(modal, /data-modal="target"/);
+  assert.match(modal, /配置目标地址/);
+  assert.match(modal, /id="target-url-input"[^>]*value=""/);
+  assert.match(modal, /当前为示例占位地址/);
+  assert.match(win.renderModals(), /data-modal="target"/);
+  assert.match(win.renderModals(), /data-action="rc-close-target"/);
+
+  // client validation rejects unsafe or placeholder addresses before calling the API
+  for (const bad of ["", "ftp://target.example.test", "https://user:pass@target.example.test/", "https://app.example.invalid/x", "https://" + "a".repeat(2049) + ".test"]) {
+    assert.ok(rc.validateTargetInput(bad).length > 0, bad);
+  }
+  assert.equal(rc.validateTargetInput("https://target.example.test/console"), "");
+  state.targetUi.value = "ftp://target.example.test";
+  await rc.saveTargetUrl();
+  assert.equal(calls.length, 0);
+  assert.match(state.targetUi.error, /http:\/\/ 或 https:\/\//);
+  assert.equal(state.targetUi.open, true);
+  assert.match(rc.renderTargetModal(), /aria-invalid="true"/);
+
+  // saving updates the header and closes the modal
+  state.targetUi.value = "https://target.example.test/console";
+  await rc.saveTargetUrl();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, "PUT");
+  assert.deepEqual(calls[0].body, { targetUrl: "https://target.example.test/console" });
+  assert.equal(state.targetUi.open, false);
+  assert.equal(state.catalog.limits.targetUrl, "https://target.example.test/console");
+  header = rc.renderHeader();
+  assert.match(header, /class="hdr-chip target target-configured"/);
+  assert.match(header, /class="target-chip-main" data-action="rc-open-target" aria-label="配置目标地址：https:\/\/target\.example\.test\/console"/);
+  assert.match(header, /class="target-chip-open" href="https:\/\/target\.example\.test\/console"/);
+  assert.match(header, /目标：https:\/\/target\.example\.test\/console/);
+  assert.ok(toasts.some((t) => /目标地址已保存/.test(t.message)));
+
+  // reopening prefills the saved address; server-side rejection keeps the dialog open with an inline error
+  rc.openTargetModal();
+  assert.equal(state.targetUi.value, "https://target.example.test/console");
+  modal = rc.renderTargetModal();
+  assert.match(modal, /已配置/);
+  assert.match(modal, /在新窗口打开/);
+  assert.match(modal, /value="https:\/\/target\.example\.test\/console"/);
+  state.targetUi.value = "https://blocked.example.test/";
+  await rc.saveTargetUrl();
+  assert.equal(calls.length, 2);
+  assert.equal(state.targetUi.open, true);
+  assert.match(state.targetUi.error, /运行中的任务/);
+  assert.match(rc.renderTargetModal(), /运行中的任务/);
+  assert.equal(state.catalog.limits.targetUrl, "https://target.example.test/console", "failed save keeps the previous target");
+  rc.closeTargetModal();
+  assert.equal(state.targetUi.open, false);
+});
+
 test("legacy features remain: write drawer, concurrency slot modal, diagnostics modal and responsive CSS", async () => {
   const { rc, state, window: win } = createHarness();
   const groups = Array.from(rc.macroGroups("write"));

@@ -52,6 +52,41 @@ def _looks_like_login_error(message: str) -> bool:
     )
 
 
+def _account_module_list(assignment: Any) -> list[dict[str, str]]:
+    """Normalize a stored account->module assignment (legacy single or multi-module list)."""
+    if not isinstance(assignment, dict):
+        return []
+    entries: list[dict[str, str]] = []
+    raw_modules = assignment.get("modules")
+    if isinstance(raw_modules, list):
+        for item in raw_modules:
+            if isinstance(item, dict) and item.get("moduleId"):
+                entries.append({"moduleId": str(item.get("moduleId")), "moduleName": str(item.get("moduleName") or "")})
+    if not entries and assignment.get("moduleId"):
+        entries.append({"moduleId": str(assignment.get("moduleId")), "moduleName": str(assignment.get("moduleName") or "")})
+    return entries
+
+
+def _module_assignments_by_user(config_modules: Any, account_modules: Any) -> dict[str, list[dict[str, str]]]:
+    """Build userId -> ordered module memberships from run config, honoring explicit accountModules."""
+    mapping: dict[str, list[dict[str, str]]] = {}
+    if isinstance(config_modules, list):
+        for module in config_modules:
+            if not isinstance(module, dict) or not module.get("moduleId"):
+                continue
+            entry = {"moduleId": str(module.get("moduleId")), "moduleName": str(module.get("moduleName") or "")}
+            for raw_uid in module.get("userIds", []) if isinstance(module.get("userIds"), list) else []:
+                memberships = mapping.setdefault(str(raw_uid), [])
+                if entry not in memberships:
+                    memberships.append(entry)
+    if isinstance(account_modules, dict):
+        for raw_uid, assignment in account_modules.items():
+            entries = _account_module_list(assignment)
+            if entries:
+                mapping[str(raw_uid)] = entries
+    return mapping
+
+
 class _ResidentControl:
     def __init__(self, run_id: str, *, original_max_browsers: int, pool_size: int, raised_max_browsers: bool, macros: list[dict[str, Any]],
                  module_mode: bool = False, modules: list[dict[str, Any]] | None = None, module_by_user: dict[str, dict[str, Any]] | None = None,
@@ -67,6 +102,7 @@ class _ResidentControl:
         self.module_semaphores = module_semaphores or {}
         self.login_gate = login_gate or threading.BoundedSemaphore(LOGIN_GATE_LIMIT)
         self.executing: set[str] = set()
+        self.executing_modules: dict[str, str] = {}
         self.state_lock = threading.Lock()
         self.login_attempts: dict[str, int] = {}
         self.login_stage: dict[str, str] = {}
@@ -291,25 +327,38 @@ class ResidentService:
                 sample_config = json.loads((raw or {}).get("run", {}).get("config_json") or "{}") if raw else {}
             except Exception:
                 sample_config = {}
-            fallback_modules: dict[str, str] = {}
-            for module_cfg in sample_config.get("modules", []) if isinstance(sample_config.get("modules"), list) else []:
-                if isinstance(module_cfg, dict):
-                    for uid in module_cfg.get("userIds", []) if isinstance(module_cfg.get("userIds"), list) else []:
-                        fallback_modules[str(uid)] = str(module_cfg.get("moduleId") or "")
-            seen_sample_users: set[str] = set()
-            unavailable: list[str] = []
+            sample_user_ids: list[str] = []
             for user in users:
                 uid = str(user.get("user_id") or "")
-                if not uid or uid in seen_sample_users:
+                if uid and uid not in sample_user_ids:
+                    sample_user_ids.append(uid)
+            # The daily run's module config is authoritative for memberships and supports overlapping userIds.
+            configured_modules = sample_config.get("modules") if isinstance(sample_config.get("modules"), list) else []
+            if configured_modules:
+                for module_cfg in configured_modules:
+                    if not isinstance(module_cfg, dict):
+                        continue
+                    mid = str(module_cfg.get("moduleId") or "")
+                    if mid not in modules_by_id:
+                        raise ResidentError("日常样本包含未知功能模块，不能按模块沿用：" + mid[:80])
+                    members = sample_groups.setdefault(mid, [])
+                    for raw_uid in module_cfg.get("userIds", []) if isinstance(module_cfg.get("userIds"), list) else []:
+                        uid = str(raw_uid or "")
+                        if uid in sample_user_ids and uid not in members:
+                            members.append(uid)
+            # Backward compatibility: older module-mode rows may only carry each user's primary module_id.
+            for user in users:
+                uid = str(user.get("user_id") or "")
+                if not uid or any(uid in members for members in sample_groups.values()):
                     continue
-                seen_sample_users.add(uid)
-                mid = str(user.get("module_id") or fallback_modules.get(uid) or "")
+                mid = str(user.get("module_id") or "")
                 if mid not in modules_by_id:
                     raise ResidentError("日常样本缺少有效的许可模块归属，不能按模块沿用；请先运行模块模式日常任务")
-                if uid not in accounts_by_id:
-                    unavailable.append(uid)
-                    continue
-                sample_groups.setdefault(mid, []).append(uid)
+                members = sample_groups.setdefault(mid, [])
+                if uid not in members:
+                    members.append(uid)
+            sample_groups = {mid: uids for mid, uids in sample_groups.items() if uids}
+            unavailable = [uid for uid in sample_user_ids if uid not in accounts_by_id]
             if unavailable:
                 raise ResidentError("日常样本中有账号已不可模拟，请重新抽样或改用自定义账号")
         normalized: list[dict[str, Any]] = []
@@ -358,21 +407,18 @@ class ResidentService:
                 user_ids = [uid.strip() for uid in raw_user_ids]
                 if len(set(user_ids)) != len(user_ids):
                     raise ResidentError(f"常驻模块「{name}」的 userIds 不能重复")
-                duplicated = [uid for uid in user_ids if uid in seen_users]
-                if duplicated:
-                    raise ResidentError("常驻账号只能属于一个模块，以下账号被重复分配：" + ", ".join(duplicated[:3]))
                 unavailable_custom = [uid for uid in user_ids if uid not in accounts_by_id]
                 if unavailable_custom:
                     raise ResidentError("常驻指定账号中有未授权账号：" + ", ".join(unavailable_custom[:3]))
             if concurrency < 1 or concurrency > len(user_ids):
                 raise ResidentError(f"常驻模块「{name}」的并发数必须在 1–{len(user_ids)} 之间（不超过该模块账号数）")
             seen_users.update(user_ids)
-            total_users += len(user_ids)
             total_concurrency += concurrency
             normalized.append({
                 "moduleId": mid, "moduleName": name, "macroIds": macro_ids, "macroCount": len(macro_ids),
                 "userIds": user_ids, "userCount": len(user_ids), "concurrency": concurrency,
             })
+        total_users = len(seen_users)
         if sample_mode:
             missing = [mid for mid in sample_groups if mid not in seen_modules]
             if missing:
@@ -394,9 +440,19 @@ class ResidentService:
         else:
             seed = raw_seed
         rng = random.Random(seed)
-        layer_by_uid = random_profile_layers([uid for module in modules_cfg for uid in module["userIds"]], rng)
+        unique_user_ids: list[str] = []
+        memberships: dict[str, list[dict[str, str]]] = {}
+        for module in modules_cfg:
+            entry = {"moduleId": module["moduleId"], "moduleName": module["moduleName"]}
+            for uid in module["userIds"]:
+                if uid not in memberships:
+                    unique_user_ids.append(uid)
+                    memberships[uid] = []
+                if entry not in memberships[uid]:
+                    memberships[uid].append(entry)
+        layer_by_uid = random_profile_layers(unique_user_ids, rng)
         macro_by_id = runtime.macro_by_id
-        pool_size = sum(int(module["userCount"]) for module in modules_cfg)
+        pool_size = len(unique_user_ids)
         total_concurrency = sum(int(module["concurrency"]) for module in modules_cfg)
         original_max = int(self.runner.max_browsers)
         target_max = max(original_max, pool_size)
@@ -413,21 +469,24 @@ class ResidentService:
             for macro_id in module["macroIds"]:
                 if macro_id not in union_ids:
                     union_ids.append(macro_id)
-            for uid in module["userIds"]:
-                account = self.runner._require_account(uid)
-                run_id = "run-" + uuid.uuid4().hex[:16]
-                self.store.create_run(run_id, uid, account.role, "[常驻活跃] " + title)
-                created_runs.append(run_id)
-                selected.append({
-                    "account": account, "userId": uid, "layer": layer_by_uid[uid],
-                    "moduleId": module["moduleId"], "moduleName": module["moduleName"],
-                })
-                assignment = {"moduleId": module["moduleId"], "moduleName": module["moduleName"]}
-                module_by_user[uid] = assignment
-                accounts_payload.append({
-                    "userId": uid, "role": account.role, "layer": layer_by_uid[uid], "runId": run_id,
-                    "moduleId": module["moduleId"], "moduleName": module["moduleName"],
-                })
+        for uid in unique_user_ids:
+            modules_for_user = memberships[uid]
+            primary = modules_for_user[0]
+            account = self.runner._require_account(uid)
+            run_id = "run-" + uuid.uuid4().hex[:16]
+            self.store.create_run(run_id, uid, account.role, "[常驻活跃] " + title)
+            created_runs.append(run_id)
+            selected.append({
+                "account": account, "userId": uid, "layer": layer_by_uid[uid],
+                "moduleId": primary["moduleId"], "moduleName": primary["moduleName"], "modules": modules_for_user,
+            })
+            module_by_user[uid] = {
+                "moduleId": primary["moduleId"], "moduleName": primary["moduleName"], "modules": modules_for_user,
+            }
+            accounts_payload.append({
+                "userId": uid, "role": account.role, "layer": layer_by_uid[uid], "runId": run_id,
+                "moduleId": primary["moduleId"], "moduleName": primary["moduleName"],
+            })
         config = {
             "moduleMode": True, "modules": modules_cfg, "accountModules": module_by_user,
             "macroIds": union_ids, "macroCount": len(union_ids),
@@ -1022,15 +1081,26 @@ class ResidentService:
         run_id = str(item.get("runId") or self._backing_run_for(resident_id, user_id))
         current_thread = threading.current_thread()
         assignment = control.module_by_user.get(user_id) or {}
-        module_id = str(assignment.get("moduleId") or item.get("moduleId") or "")
-        module_name = str(assignment.get("moduleName") or item.get("moduleName") or "")
-        module_macros = getattr(control, "module_macros", {}).get(module_id, [])
+        assigned_modules = _account_module_list(assignment)
+        if not assigned_modules and item.get("moduleId"):
+            assigned_modules = [{"moduleId": str(item.get("moduleId") or ""), "moduleName": str(item.get("moduleName") or "")}]
+        module_macros_map = getattr(control, "module_macros", {})
+        account_modules: list[dict[str, str]] = []
+        seen_module_ids: set[str] = set()
+        for entry in assigned_modules:
+            mid = str(entry.get("moduleId") or "")
+            if not mid or mid in seen_module_ids:
+                continue
+            seen_module_ids.add(mid)
+            if mid in control.module_semaphores and module_macros_map.get(mid):
+                account_modules.append({"moduleId": mid, "moduleName": str(entry.get("moduleName") or "")})
+        module_cursor = 0
         session_id: str | None = None
         try:
             with self.runner._user_lock(user_id):
                 if control.stop_event.is_set():
                     return
-                if not module_macros:
+                if not account_modules:
                     self._mark_needs_attention(resident_id, user_id, "所属功能模块没有可用常驻宏", close_session=False)
                     return
                 jitter_ms = max(0, int(self.login_jitter_max_ms))
@@ -1102,6 +1172,11 @@ class ResidentService:
                         session_id = str(relogin["sessionId"])
                         due_ts = time.time()
                         self.store.update_resident_account(resident_id, user_id, status="active", error=None, next_due_at=_iso_at(due_ts))
+                    round_module = account_modules[module_cursor % len(account_modules)]
+                    module_cursor += 1
+                    module_id = round_module["moduleId"]
+                    module_name = round_module.get("moduleName") or ""
+                    module_macros = module_macros_map.get(module_id, [])
                     macro = self._choose_macro(module_macros, last_macro_id)
                     scheduled_at = _iso_at(due_ts)
                     semaphore = control.module_semaphores[module_id]
@@ -1126,10 +1201,13 @@ class ResidentService:
                     started_at = now_iso()
                     with control.state_lock:
                         control.executing.add(user_id)
+                        control.executing_modules[user_id] = module_id
                     try:
                         activity_id = self.store.start_resident_activity(
                             resident_id, user_id=user_id, run_id=run_id, macro_id=macro["id"], title=macro["title"],
                             scheduled_at=scheduled_at, started_at=started_at,
+                            detail={"residentRunId": resident_id, "macroId": macro["id"], "layer": layer,
+                                    "moduleId": module_id, "moduleName": module_name},
                         )
                         step_cursor = self._next_step_index(run_id)
                         meta = {
@@ -1145,6 +1223,7 @@ class ResidentService:
                     finally:
                         with control.state_lock:
                             control.executing.discard(user_id)
+                            control.executing_modules.pop(user_id, None)
                         semaphore.release()
                     finished_at = now_iso()
                     duration = int(result.get("durationMs") or 0)
@@ -1206,27 +1285,22 @@ class ResidentService:
             config = {}
         module_mode = bool(config.get("moduleMode", False))
         config_modules = config.get("modules") if isinstance(config.get("modules"), list) else []
-        module_by_user: dict[str, dict[str, Any]] = {}
-        for module in config_modules:
-            if not isinstance(module, dict):
-                continue
-            for uid in module.get("userIds", []) if isinstance(module.get("userIds"), list) else []:
-                module_by_user[str(uid)] = {"moduleId": module.get("moduleId"), "moduleName": module.get("moduleName")}
-        if isinstance(config.get("accountModules"), dict):
-            module_by_user.update(config["accountModules"])
+        module_by_user = _module_assignments_by_user(config_modules, config.get("accountModules"))
         control = self._controls.get(resident_id)
         executing_now: set[str] = set()
+        executing_modules: dict[str, str] = {}
         login_attempts: dict[str, int] = {}
         if control is not None:
             with control.state_lock:
                 executing_now = set(control.executing)
+                executing_modules = dict(control.executing_modules)
                 login_attempts = dict(control.login_attempts)
         display_cache: dict[str, dict[str, Any]] = {}
         accounts: list[dict[str, Any]] = []
         for row in raw["accounts"]:
             uid = row["user_id"]
             info = display_cache.setdefault(uid, self._account_display(uid))
-            assignment = module_by_user.get(uid, {})
+            assignments = module_by_user.get(uid, [])
             online = self.runner.session_for(uid) is not None
             item = {
                 "userId": uid,
@@ -1247,8 +1321,12 @@ class ResidentService:
                 "sessionOnline": online,
             }
             if module_mode:
-                item["moduleId"] = row.get("module_id") or assignment.get("moduleId")
-                item["moduleName"] = row.get("module_name") or assignment.get("moduleName")
+                primary = assignments[0] if assignments else {}
+                item["moduleId"] = row.get("module_id") or primary.get("moduleId")
+                item["moduleName"] = row.get("module_name") or primary.get("moduleName")
+                item["modules"] = assignments
+                item["moduleIds"] = [entry.get("moduleId") for entry in assignments]
+                item["moduleNames"] = [entry.get("moduleName") for entry in assignments]
                 item["executing"] = uid in executing_now
                 if uid in login_attempts:
                     item["loginAttempts"] = int(login_attempts[uid])
@@ -1264,9 +1342,16 @@ class ResidentService:
                 "durationMs": act.get("duration_ms"), "error": act.get("error"),
             }
             if module_mode:
-                assignment = module_by_user.get(uid, {})
-                activity_item["moduleId"] = assignment.get("moduleId")
-                activity_item["moduleName"] = assignment.get("moduleName")
+                try:
+                    activity_detail = json.loads(act.get("detail_json") or "{}")
+                except Exception:
+                    activity_detail = {}
+                assignments = module_by_user.get(uid, [])
+                primary = assignments[0] if assignments else {}
+                activity_item["moduleId"] = activity_detail.get("moduleId") or primary.get("moduleId")
+                activity_item["moduleName"] = (
+                    activity_detail.get("moduleName") if activity_detail.get("moduleId") else primary.get("moduleName")
+                )
             activities.append(activity_item)
         active_count = sum(1 for item in accounts if item["status"] in {"active", "running"})
         needs_count = sum(1 for item in accounts if item["status"] == "needs_attention")
@@ -1279,15 +1364,14 @@ class ResidentService:
         elapsed_ms = max(0, int(((end_ts or 0) - start_ts) * 1000)) if start_ts and end_ts else 0
         pool_size = int(config.get("poolSize") or len(accounts))
         modules_summary: list[dict[str, Any]] = []
-        online_accounts = 0
+        online_accounts = sum(1 for item in accounts if item["sessionOnline"])
         if module_mode:
             for module in config_modules:
                 if not isinstance(module, dict):
                     continue
                 uids = [str(uid) for uid in module.get("userIds", [])]
                 online = sum(1 for uid in uids if self.runner.session_for(uid) is not None)
-                executing = sum(1 for uid in uids if uid in executing_now)
-                online_accounts += online
+                executing = sum(1 for uid in uids if executing_modules.get(uid) == module.get("moduleId"))
                 modules_summary.append({
                     "moduleId": module.get("moduleId"), "moduleName": module.get("moduleName"),
                     "concurrency": int(module.get("concurrency") or 0), "online": online, "executing": executing,
@@ -1351,11 +1435,19 @@ class ResidentService:
         grouped: dict[str, list[dict[str, Any]]] = {}
         for act in sorted(raw["activities"], key=lambda item: (item.get("started_at") or "", int(item.get("id") or 0))):
             title = act.get("title") or act.get("macro_id") or "常驻活动"
-            grouped.setdefault(act["user_id"], []).append({
+            try:
+                activity_detail = json.loads(act.get("detail_json") or "{}")
+            except Exception:
+                activity_detail = {}
+            step_item = {
                 "macroId": act.get("macro_id"), "title": title, "status": act.get("status"),
                 "startedAt": act.get("started_at"), "finishedAt": act.get("finished_at"),
                 "durationMs": act.get("duration_ms"), "error": act.get("error"),
-            })
+            }
+            if activity_detail.get("moduleId"):
+                step_item["moduleId"] = activity_detail.get("moduleId")
+                step_item["moduleName"] = activity_detail.get("moduleName") or ""
+            grouped.setdefault(act["user_id"], []).append(step_item)
         accounts: list[dict[str, Any]] = []
         for row in raw["accounts"]:
             uid = row["user_id"]
@@ -1371,8 +1463,13 @@ class ResidentService:
             }
             module_mode = bool(snap.get("config", {}).get("moduleMode"))
             if module_mode or row.get("module_id"):
-                account_item["moduleId"] = row.get("module_id")
-                account_item["moduleName"] = row.get("module_name")
+                snap_account = next((item for item in snap["accounts"] if item["userId"] == uid), {})
+                account_item["moduleId"] = row.get("module_id") or snap_account.get("moduleId")
+                account_item["moduleName"] = row.get("module_name") or snap_account.get("moduleName")
+                if snap_account.get("modules"):
+                    account_item["modules"] = snap_account["modules"]
+                    account_item["moduleIds"] = snap_account.get("moduleIds", [])
+                    account_item["moduleNames"] = snap_account.get("moduleNames", [])
             accounts.append(account_item)
         task = snap["run"]
         total = sum(item["activitiesCompleted"] + item["activitiesFailed"] for item in accounts)

@@ -824,7 +824,6 @@ class SimulationService:
         normalized: list[dict[str, Any]] = []
         seen_modules: set[str] = set()
         seen_users: set[str] = set()
-        total_users = 0
         total_concurrency = 0
         for index, item in enumerate(raw_modules, start=1):
             if not isinstance(item, dict):
@@ -856,9 +855,6 @@ class SimulationService:
             user_ids = [uid.strip() for uid in raw_user_ids]
             if len(set(user_ids)) != len(user_ids):
                 raise SimulationError(f"模块「{name}」的 userIds 不能重复")
-            duplicated = [uid for uid in user_ids if uid in seen_users]
-            if duplicated:
-                raise SimulationError("账号只能属于一个模块，以下账号被重复分配：" + ", ".join(duplicated[:3]))
             unavailable = [uid for uid in user_ids if uid not in accounts_by_id]
             if unavailable:
                 raise SimulationError("指定账号中有未授权账号：" + ", ".join(unavailable[:3]))
@@ -868,12 +864,12 @@ class SimulationService:
             if concurrency < 1 or concurrency > len(user_ids):
                 raise SimulationError(f"模块「{name}」的并发数必须在 1–{len(user_ids)} 之间（不超过该模块账号数）")
             seen_users.update(user_ids)
-            total_users += len(user_ids)
             total_concurrency += concurrency
             normalized.append({
                 "moduleId": mid, "moduleName": name, "macroIds": macro_ids, "macroCount": len(macro_ids),
                 "userIds": user_ids, "userCount": len(user_ids), "concurrency": concurrency,
             })
+        total_users = len(seen_users)
         if total_users > MODULE_LIMITS["maxAccounts"]:
             raise SimulationError(f"模块模式总账号数不能超过 {MODULE_LIMITS['maxAccounts']}（当前 {total_users}）")
         if total_concurrency > MODULE_LIMITS["maxConcurrencyTotal"]:
@@ -886,13 +882,19 @@ class SimulationService:
         else:
             seed = raw_seed
         rng = random.Random(seed)
-        layer_by_uid = random_profile_layers([uid for module in normalized for uid in module["userIds"]], rng)
+        unique_user_ids: list[str] = []
+        for module in normalized:
+            for uid in module["userIds"]:
+                if uid not in unique_user_ids:
+                    unique_user_ids.append(uid)
+        layer_by_uid = random_profile_layers(unique_user_ids, rng)
         preset = INTENSITIES[intensity_id]
         policy = self.get_policy()
         sim_id = "sim-" + uuid.uuid4().hex[:12]
         selected: list[dict[str, Any]] = []
-        plans: dict[str, list[dict[str, Any]]] = {}
-        users: list[dict[str, Any]] = []
+        plan_parts: dict[str, list[list[dict[str, Any]]]] = {}
+        template_by_uid: dict[str, str] = {}
+        users_by_id: dict[str, dict[str, Any]] = {}
         union_macros: dict[str, dict[str, Any]] = {}
         template_mix: dict[str, int] = {}
         quotas: Counter[str] = Counter()
@@ -901,26 +903,49 @@ class SimulationService:
             macro_list = [runtime.macro_by_id[macro_id] for macro_id in module["macroIds"]]
             for macro in macro_list:
                 union_macros.setdefault(macro["id"], macro)
+            count = max(1, min(int(preset["stepsPerUser"]), len(macro_list)))
             for uid in module["userIds"]:
                 layer = layer_by_uid[uid]
-                selected.append({
-                    "account": accounts_by_id[uid], "userId": uid, "layer": layer,
-                    "moduleId": module["moduleId"], "moduleName": module["moduleName"],
-                })
-                count = max(1, min(int(preset["stepsPerUser"]), len(macro_list)))
+                if uid not in plan_parts:
+                    template = TEMPLATES[(seed + account_index) % len(TEMPLATES)]
+                    template_by_uid[uid] = template
+                    template_mix[template] = template_mix.get(template, 0) + 1
+                    account_index += 1
+                    plan_parts[uid] = []
+                    selected.append({
+                        "account": accounts_by_id[uid], "userId": uid, "layer": layer,
+                        "moduleId": module["moduleId"], "moduleName": module["moduleName"],
+                    })
+                    users_by_id[uid] = {
+                        "userId": uid, "role": accounts_by_id[uid].role, "layer": layer, "quotaLayer": layer,
+                        "moduleId": module["moduleId"], "moduleName": module["moduleName"],
+                    }
+                    quotas[layer] += 1
                 picked = rng.sample(macro_list, count)
-                template = TEMPLATES[(seed + account_index) % len(TEMPLATES)]
-                plans[uid] = [{**macro, "template": template} for macro in picked]
-                template_mix[template] = template_mix.get(template, 0) + 1
-                run_id = "run-" + uuid.uuid4().hex[:16]
-                self.store.create_run(run_id, uid, accounts_by_id[uid].role, "[轨迹模拟] " + spec["title"])
-                users.append({
-                    "userId": uid, "role": accounts_by_id[uid].role, "layer": layer, "quotaLayer": layer,
-                    "runId": run_id, "stepsPlanned": len(picked),
-                    "moduleId": module["moduleId"], "moduleName": module["moduleName"],
-                })
-                quotas[layer] += 1
-                account_index += 1
+                plan_parts[uid].append([
+                    {
+                        **macro, "template": template_by_uid[uid],
+                        "moduleId": module["moduleId"], "moduleName": module["moduleName"],
+                    }
+                    for macro in picked
+                ])
+        plans: dict[str, list[dict[str, Any]]] = {}
+        users: list[dict[str, Any]] = []
+        for item in selected:
+            uid = item["userId"]
+            parts = plan_parts.get(uid, [])
+            merged: list[dict[str, Any]] = []
+            for offset in range(max((len(part) for part in parts), default=0)):
+                for part in parts:
+                    if offset < len(part):
+                        merged.append(part[offset])
+            plans[uid] = merged
+            run_id = "run-" + uuid.uuid4().hex[:16]
+            self.store.create_run(run_id, uid, accounts_by_id[uid].role, "[轨迹模拟] " + spec["title"])
+            user_payload = users_by_id[uid]
+            user_payload["runId"] = run_id
+            user_payload["stepsPlanned"] = len(merged)
+            users.append(user_payload)
         macro_list_union = list(union_macros.values())
         macro_ids_union = [macro["id"] for macro in macro_list_union]
         worker_count = max(1, min(int(self.runner.max_browsers), total_concurrency, total_users))
@@ -1197,6 +1222,7 @@ class SimulationService:
     def _run_account(
         self, sim_id: str, item: dict[str, Any], plan: list[dict[str, Any]], intensity_id: str, seed: int,
         dwell_enabled: bool, control: _Control, activity_semaphore: threading.BoundedSemaphore | None = None,
+        module_semaphores: dict[str, threading.BoundedSemaphore] | None = None,
     ) -> None:
         account = item["account"]
         user_id = str(item["userId"])
@@ -1302,7 +1328,13 @@ class SimulationService:
                     error_text = ""
 
                 def _call_macro(code: str, meta: dict[str, Any]) -> dict[str, Any] | None:
-                    if activity_semaphore is None:
+                    semaphore = activity_semaphore
+                    if module_semaphores is not None:
+                        module_id = str(macro.get("moduleId") or "")
+                        semaphore = module_semaphores.get(module_id)
+                        if semaphore is None:
+                            raise SimulationError("未找到步骤所属模块的并发配置：" + (module_id[:80] or str(macro.get("id") or "")))
+                    if semaphore is None:
                         return runner._run_logged_step(run_id, account, session_id, step_index, macro["title"], code, meta=meta)
                     # A module activity slot is acquired only while running; stop/skip abort, pause waits without holding a slot.
                     while True:
@@ -1311,7 +1343,7 @@ class SimulationService:
                         if not control.pause_event.is_set():
                             control.pause_event.wait(0.05)
                             continue
-                        if not activity_semaphore.acquire(timeout=0.05):
+                        if not semaphore.acquire(timeout=0.05):
                             continue
                         try:
                             if control.stop_event.is_set() or user_id in control.skipped_users:
@@ -1320,7 +1352,7 @@ class SimulationService:
                                 continue
                             return runner._run_logged_step(run_id, account, session_id, step_index, macro["title"], code, meta=meta)
                         finally:
-                            activity_semaphore.release()
+                            semaphore.release()
 
                 for index, macro in enumerate(plan):
                     await_result = self._await_running(control)
@@ -1331,6 +1363,9 @@ class SimulationService:
                         user_status = "skipped"
                         break
                     template = str(macro.get("template") or "read-pause")
+                    module_fields: dict[str, Any] = {}
+                    if module_semaphores is not None and macro.get("moduleId"):
+                        module_fields = {"moduleId": macro.get("moduleId"), "moduleName": macro.get("moduleName") or ""}
                     step_index = step_offset + index
                     if macro["id"] in control.disabled_macros:
                         finished_at = now_iso()
@@ -1342,7 +1377,7 @@ class SimulationService:
                             sim_id, user_id=user_id, run_id=run_id, step_log_id=None, macro_id=macro["id"],
                             title=macro["title"], step_index=step_index, status="failed", started_at=finished_at,
                             finished_at=finished_at, duration_ms=0,
-                            detail={"macroId": macro["id"], "layer": layer, "error": message, "failureClass": "circuit_open", "attempts": 0, "template": template},
+                            detail={"macroId": macro["id"], "layer": layer, "error": message, "failureClass": "circuit_open", "attempts": 0, "template": template, **module_fields},
                         )
                         store.update_sim_user(sim_id, user_id, status="running", steps_completed=completed, steps_failed=failed)
                         continue
@@ -1373,6 +1408,7 @@ class SimulationService:
                         meta = {
                             "source": "simulation", "simRunId": sim_id, "macroId": macro["id"],
                             "macroTitle": macro["title"], "userLayer": layer, "attempt": attempts, "template": template,
+                            **module_fields,
                         }
                         if macro.get("kind") == "write":
                             meta["isolatedSyntheticWrite"] = True
@@ -1416,6 +1452,7 @@ class SimulationService:
                                 "source": "simulation", "simRunId": sim_id, "macroId": macro["id"],
                                 "macroTitle": macro["title"], "userLayer": layer, "attempt": attempts,
                                 "template": template, "selfHeal": True, "selfHealDiagnosis": str(proposal.get("diagnosis") or "")[:500],
+                                **module_fields,
                             }
                             healed_result = _call_macro(healed_code, heal_meta)
                             if healed_result is None:
@@ -1449,7 +1486,7 @@ class SimulationService:
                             sim_id, user_id=user_id, run_id=run_id, step_log_id=final_log_id, macro_id=macro["id"],
                             title=macro["title"], step_index=step_index, status="failed", started_at=started_at,
                             finished_at=finished_at, duration_ms=final_duration,
-                            detail={"macroId": macro["id"], "layer": layer, "error": "模拟停止或账号跳过", "failureClass": "aborted", "attempts": attempts, "template": template},
+                            detail={"macroId": macro["id"], "layer": layer, "error": "模拟停止或账号跳过", "failureClass": "aborted", "attempts": attempts, "template": template, **module_fields},
                         )
                         user_status = "stopped" if control.stop_event.is_set() else "skipped"
                         break
@@ -1457,7 +1494,7 @@ class SimulationService:
                         completed += 1
                         with control.lock:
                             control.macro_failures[macro["id"]] = 0
-                        detail = {"macroId": macro["id"], "layer": layer, "template": template, "attempts": attempts}
+                        detail = {"macroId": macro["id"], "layer": layer, "template": template, "attempts": attempts, **module_fields}
                         if using_healed:
                             detail["selfHealApplied"] = True
                         if heal_detail is not None:
@@ -1481,6 +1518,7 @@ class SimulationService:
                         detail = {
                             "macroId": macro["id"], "layer": layer, "error": final_error, "failureClass": failure_class,
                             "attempts": attempts, "template": template, "circuitOpened": circuit_opened,
+                            **module_fields,
                         }
                         if using_healed:
                             detail["selfHealApplied"] = True
@@ -1619,11 +1657,10 @@ class SimulationService:
                             item = pending[mid].popleft()
                             in_flight[mid] += 1
                             rr["next"] = (idx + 1) % len(ordered_ids)
-                            semaphore = module_semaphores.get(mid)
                             try:
                                 future = pool.submit(
                                     self._run_account, sim_id, item, plans.get(item["userId"], []), intensity_id, seed,
-                                    dwell_enabled, control, semaphore,
+                                    dwell_enabled, control, None, module_semaphores,
                                 )
                             except Exception:
                                 in_flight[mid] -= 1
@@ -1840,12 +1877,16 @@ class SimulationService:
                 detail = json.loads(step.get("detail_json") or "{}")
             except Exception:
                 detail = {}
-            recent_steps.append({
+            recent_item = {
                 "id": step["id"], "title": step["title"], "macroId": step["macro_id"],
                 "layer": user_layer.get(str(step["user_id"]), ""), "status": step["status"],
                 "durationMs": step.get("duration_ms") or 0, "startedAt": step.get("started_at"),
                 "error": str(detail.get("error") or "")[:160],
-            })
+            }
+            if detail.get("moduleId"):
+                recent_item["moduleId"] = detail.get("moduleId")
+                recent_item["moduleName"] = detail.get("moduleName") or ""
+            recent_steps.append(recent_item)
         if status in {"completed", "stopped", "failed"} and run.get("finished_at"):
             elapsed_ms = _ms_between(run.get("started_at"), run.get("finished_at"))
         else:
@@ -1938,6 +1979,17 @@ class SimulationService:
         steps_by_user: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for step in raw["steps"]:
             steps_by_user[str(step.get("user_id") or "")].append(step)
+        module_membership: dict[str, list[dict[str, Any]]] = {}
+        config = snapshot.get("config") if isinstance(snapshot.get("config"), dict) else {}
+        for module_cfg in config.get("modules", []) if isinstance(config.get("modules"), list) else []:
+            if not isinstance(module_cfg, dict):
+                continue
+            for raw_uid in module_cfg.get("userIds", []) if isinstance(module_cfg.get("userIds"), list) else []:
+                uid = str(raw_uid)
+                entry = {"moduleId": module_cfg.get("moduleId"), "moduleName": module_cfg.get("moduleName")}
+                memberships = module_membership.setdefault(uid, [])
+                if entry not in memberships:
+                    memberships.append(entry)
         accounts: list[dict[str, Any]] = []
         for user in raw["users"]:
             user_id = str(user.get("user_id") or "")
@@ -1947,7 +1999,7 @@ class SimulationService:
                     detail = json.loads(step.get("detail_json") or "{}")
                 except Exception:
                     detail = {}
-                steps.append({
+                step_item = {
                     "index": int(step.get("step_index") or 0),
                     "macroId": str(step.get("macro_id") or ""),
                     "title": str(step.get("title") or step.get("macro_id") or "业务步骤"),
@@ -1956,7 +2008,11 @@ class SimulationService:
                     "finishedAt": step.get("finished_at"),
                     "durationMs": int(step.get("duration_ms") or 0),
                     "error": _audit_error_text(detail.get("error")),
-                })
+                }
+                if detail.get("moduleId"):
+                    step_item["moduleId"] = detail.get("moduleId")
+                    step_item["moduleName"] = detail.get("moduleName") or ""
+                steps.append(step_item)
             account_item = {
                 "userId": user_id,
                 "displayName": display_names.get(user_id, "") or user_id,
@@ -1975,6 +2031,11 @@ class SimulationService:
             if bool(snapshot.get("config", {}).get("moduleMode")) or user.get("module_id"):
                 account_item["moduleId"] = user.get("module_id")
                 account_item["moduleName"] = user.get("module_name")
+                memberships = module_membership.get(user_id, [])
+                if memberships:
+                    account_item["modules"] = memberships
+                    account_item["moduleIds"] = [entry.get("moduleId") for entry in memberships]
+                    account_item["moduleNames"] = [entry.get("moduleName") for entry in memberships]
             accounts.append(account_item)
         metric_keys = ("selectedUsers", "succeededUsers", "failedUsers", "skippedUsers", "completedSteps", "failedSteps", "plannedSteps", "successRatePct")
         metrics = {key: snapshot["metrics"].get(key, 0) for key in metric_keys}

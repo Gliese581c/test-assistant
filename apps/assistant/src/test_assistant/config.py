@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+import codecs
+import ipaddress
 import json
+import logging
 import os
 import sys
+import tempfile
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+
+
+LOGGER = logging.getLogger("test_assistant.config")
+MAX_TARGET_URL_LENGTH = 2048
 
 
 DEFAULT_ALLOWED_DOMAINS: tuple[str, ...] = (
@@ -75,18 +84,142 @@ def parse_dwell(raw: str | None) -> dict[str, Any] | None:
 
 
 def validate_target_url(raw: str) -> str:
+    if not isinstance(raw, str):
+        raise ValueError("target-url 必须是字符串")
+    if any(unicodedata.category(ch) in {"Cc", "Cf"} for ch in raw):
+        raise ValueError("target-url 不能包含控制字符")
     value = raw.strip()
-    parsed = urlsplit(value)
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+    if value == "":
+        raise ValueError("target-url 不能为空")
+    if len(value) > MAX_TARGET_URL_LENGTH:
+        raise ValueError(f"target-url 长度不能超过 {MAX_TARGET_URL_LENGTH} 个字符")
+    if any(ch.isspace() for ch in value):
+        raise ValueError("target-url 不能包含空白字符")
+    try:
+        parsed = urlsplit(value)
+        hostname = parsed.hostname
+        parsed.port
+    except ValueError as error:
+        raise ValueError("target-url 必须是 http:// 或 https:// 开头的有效地址") from error
+    if parsed.scheme.lower() not in {"http", "https"} or not hostname:
         raise ValueError("target-url 必须是 http:// 或 https:// 开头的有效地址")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("target-url 不能包含账号或密码")
+    normalized_host = hostname.rstrip(".").lower()
+    if normalized_host == "invalid" or normalized_host.endswith(".invalid"):
+        raise ValueError("target-url 不能使用占位地址（example.invalid 或其他 .invalid 域名）")
+    _hostname_to_ascii(hostname)
     return value
+
+
+def _hostname_to_ascii(hostname: str) -> str:
+    host = hostname.lower()
+    if ":" in host:
+        try:
+            return "[" + ipaddress.IPv6Address(host).compressed + "]"
+        except ValueError as error:
+            raise ValueError("invalid IPv6 host") from error
+    try:
+        return host.encode("idna").decode("ascii")
+    except UnicodeError as error:
+        raise ValueError("invalid IDN host") from error
 
 
 def target_domain_pattern(target_url: str) -> str:
     parsed = urlsplit(target_url)
-    return f"{parsed.scheme.lower()}://{parsed.hostname.lower()}"
+    hostname = parsed.hostname or ""
+    return f"{parsed.scheme.lower()}://{_hostname_to_ascii(hostname)}"
+
+
+class TargetConfigError(RuntimeError):
+    """Raised when config.local.json cannot be read or safely updated."""
+
+
+def _read_saved_target_url(config_path: Path) -> str | None:
+    """Read top-level targetUrl; invalid or unreadable config never blocks startup."""
+    path = Path(config_path)
+    if not path.exists():
+        return None
+    try:
+        raw = path.read_bytes()
+    except OSError as error:
+        LOGGER.warning("无法读取本地配置文件 %s，已忽略 targetUrl：%s", path, error)
+        return None
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as error:
+        LOGGER.warning("本地配置文件不是有效 UTF-8，已忽略 targetUrl：%s（%s）", path, error)
+        return None
+    try:
+        document = json.loads(text)
+    except json.JSONDecodeError as error:
+        LOGGER.warning("本地配置文件不是有效 JSON，已忽略 targetUrl：%s（%s）", path, error)
+        return None
+    if not isinstance(document, dict):
+        LOGGER.warning("本地配置文件顶层不是 JSON 对象，已忽略 targetUrl：%s", path)
+        return None
+    if "targetUrl" not in document:
+        return None
+    raw_value = document.get("targetUrl")
+    if not isinstance(raw_value, str):
+        LOGGER.warning("本地配置 targetUrl 必须是字符串，已忽略：%s", path)
+        return None
+    try:
+        return validate_target_url(raw_value)
+    except ValueError as error:
+        LOGGER.warning("本地配置 targetUrl 无效，已忽略：%s（%s）", path, error)
+        return None
+
+
+def _atomic_write_text(path: Path, text: str, *, encoding: str) -> None:
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(fd, "w", encoding=encoding, newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, path)
+    except Exception:
+        try:
+            temp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def update_target_config(repo_root: Path, target_url: str) -> Path:
+    """Persist top-level targetUrl while preserving all other keys and any UTF-8 BOM."""
+    value = validate_target_url(target_url)
+    path = Path(repo_root) / "config.local.json"
+    document: dict[str, Any] = {}
+    use_bom = False
+    if path.exists():
+        try:
+            raw = path.read_bytes()
+        except OSError as error:
+            raise TargetConfigError(f"无法读取现有配置文件 {path}：{error}") from error
+        use_bom = raw.startswith(codecs.BOM_UTF8)
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError as error:
+            raise TargetConfigError(f"现有配置文件不是有效 UTF-8：{path}") from error
+        try:
+            existing = json.loads(text)
+        except json.JSONDecodeError as error:
+            raise TargetConfigError(f"现有配置文件不是有效 JSON：{path}（{error}）") from error
+        if not isinstance(existing, dict):
+            raise TargetConfigError(f"现有配置文件顶层不是 JSON 对象：{path}")
+        document = existing
+    document["targetUrl"] = value
+    payload = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
+    encoding = "utf-8-sig" if use_bom else "utf-8"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write_text(path, payload, encoding=encoding)
+    except OSError as error:
+        raise TargetConfigError(f"无法写入配置文件 {path}：{error}") from error
+    return path
 
 
 def parse_login(raw: str | None) -> dict[str, Any] | None:
@@ -138,6 +271,7 @@ class Settings:
     allowed_domains: tuple[str, ...] = DEFAULT_ALLOWED_DOMAINS
     worker_timeout_seconds: float = 180.0
     standard_actions_file: Path | None = None
+    target_url_source: str = "default"
 
     @classmethod
     def create(
@@ -185,8 +319,23 @@ class Settings:
         if port < 0 or port > 65535:
             raise ValueError("port must be between 0 and 65535")
         patterns = allowed_domains if allowed_domains is not None else _parse_allowed_domains(os.environ.get("TEST_ASSISTANT_ALLOWED_DOMAINS"))
-        raw_target = target_url if target_url is not None else os.environ.get("TEST_ASSISTANT_TARGET_URL")
-        chosen_target = validate_target_url(raw_target if raw_target is not None and raw_target.strip() != "" else DEFAULT_TARGET_URL)
+        if target_url is not None and not isinstance(target_url, str):
+            raise ValueError("target-url 必须是字符串")
+        env_target = os.environ.get("TEST_ASSISTANT_TARGET_URL")
+        if target_url is not None and target_url.strip() != "":
+            chosen_target = validate_target_url(target_url)
+            target_source = "argument"
+        elif env_target is not None and env_target.strip() != "":
+            chosen_target = validate_target_url(env_target)
+            target_source = "environment"
+        else:
+            saved_target = _read_saved_target_url(repo / "config.local.json")
+            if saved_target is not None:
+                chosen_target = saved_target
+                target_source = "file"
+            else:
+                chosen_target = DEFAULT_TARGET_URL
+                target_source = "default"
         patterns = tuple(dict.fromkeys((*patterns, target_domain_pattern(chosen_target))))
         raw_dwell = dwell if dwell is not None else os.environ.get("TEST_ASSISTANT_DWELL")
         raw_login = login if login is not None else os.environ.get("TEST_ASSISTANT_LOGIN")
@@ -216,4 +365,5 @@ class Settings:
             headless=headless,
             allowed_domains=tuple(patterns),
             standard_actions_file=standard_path,
+            target_url_source=target_source,
         )

@@ -420,7 +420,7 @@ h1, p { margin: 0; }
   .app-header { height: auto; padding: 10px 16px; flex-wrap: wrap; gap: 8px; }
   .brand-area { flex-wrap: wrap; gap: 8px 12px; }
   .nav-group { border-left: none; padding-left: 0; }
-  .hdr-chip.target { display: none; }
+  .header-chips { flex-wrap: wrap; }
   .scenario-grid { grid-template-columns: minmax(0, 1fr); }
   .scenario-card { min-height: auto; }
   .scenario-desc { min-height: 0; }
@@ -491,6 +491,17 @@ a.brand:focus-visible { outline: 2px solid var(--blue); outline-offset: 4px; }
 /* 交互优化：目标链接、快捷键提示、加载骨架、应用内确认 */
 a.hdr-chip.target { text-decoration: none; cursor: pointer; }
 a.hdr-chip.target:hover { background: #e8e8ed; color: var(--ink); }
+/* 目标地址：可点击配置 + 在新窗口打开 */
+button.hdr-chip.target { border: 0; font-family: inherit; cursor: pointer; appearance: none; }
+button.hdr-chip.target:hover { background: #e8e8ed; color: var(--ink); }
+.hdr-chip.target.target-unset { padding: 0 11px; }
+.hdr-chip.target.target-configured { padding: 0; gap: 0; }
+.target-chip-main { flex: 1 1 auto; min-width: 0; height: 30px; display: inline-flex; align-items: center; gap: 6px; padding: 0 4px 0 11px; border: 0; background: transparent; color: inherit; font: inherit; cursor: pointer; }
+.target-chip-main:hover, .target-chip-open:hover { background: #e8e8ed; color: var(--ink); }
+.target-chip-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.target-chip-edit { flex: none; color: var(--blue-ink); font-size: 11px; font-weight: 600; }
+.target-chip-open { flex: none; width: 28px; height: 30px; display: inline-flex; align-items: center; justify-content: center; color: var(--blue-ink); text-decoration: none; font-size: 13px; }
+.target-chip-main:focus-visible, .target-chip-open:focus-visible, button.hdr-chip.target:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
 .kbd-hint { display: inline-flex; align-items: center; justify-content: center; gap: 3px; white-space: nowrap; }
 .kbd-hint kbd { font-family: var(--font-mono); font-size: .92em; line-height: 1.25; padding: 0 4px; border: 1px solid #d2d2d7; border-bottom-width: 1.5px; border-radius: 4px; background: #f7f7f9; color: var(--gray); }
 .main:focus { outline: none; }
@@ -1235,6 +1246,28 @@ html.desktop-shell .resident-panel-foot { padding: 8px 15px 9px; }
 .concurrency-note .dot { margin-top: 5px; }
 .concurrency-note.amber { color: var(--amber); background: var(--amber-soft); border-color: #f0d8b4; }
 .concurrency-card .modal-actions { margin-top: 16px; }
+/* 目标地址配置弹层 */
+.target-card { width: min(620px, 100%); border-color: var(--hair); }
+.target-card .modal-icon { background: var(--blue-soft); color: var(--blue-ink); }
+.target-body { display: flex; flex-direction: column; gap: 12px; }
+.target-copy { font-size: 13px; line-height: 1.65; color: var(--gray); margin: 0; }
+.target-current { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border: 1px solid var(--hair); border-radius: 12px; background: #f8f9fb; }
+.target-current-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.target-current-value { min-width: 0; color: var(--ink); font-size: 13px; font-weight: 600; word-break: break-all; }
+.target-unset-text { color: var(--soft); font-size: 13px; }
+.target-open-link { flex: none; }
+.target-field { display: flex; flex-direction: column; gap: 6px; }
+.target-label { font-size: 12px; font-weight: 600; color: var(--ink); }
+.target-url-input { width: 100%; height: 42px; padding: 0 12px; border: 1px solid #d2d2d7; border-radius: 10px; background: #fff; color: var(--ink); font-family: var(--font-mono); font-size: 13px; }
+.target-url-input:focus { border-color: #0a84ff; box-shadow: 0 0 0 3px rgba(10, 132, 255, .16); outline: none; }
+.target-url-input[aria-invalid="true"] { border-color: var(--red); }
+.target-help { color: var(--soft); font-size: 12px; line-height: 1.5; }
+.target-error { color: var(--red); font-size: 12px; line-height: 1.5; }
+.target-error.hidden { display: none; }
+.target-note { display: flex; align-items: flex-start; gap: 7px; padding: 9px 11px; border: 1px solid var(--hair); border-radius: 10px; background: #f8f9fb; color: var(--gray); font-size: 12px; line-height: 1.55; }
+.target-note .dot { margin-top: 5px; }
+.target-note code { padding: 1px 4px; border-radius: 4px; background: #eff3f8; font-family: var(--font-mono); font-size: 11px; }
+.target-card .modal-actions { margin-top: 16px; }
 
 
 /* 系统日志与诊断 */

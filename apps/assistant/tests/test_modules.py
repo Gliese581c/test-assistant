@@ -205,7 +205,6 @@ def test_daily_modules_validation_boundaries(tmp_path: Path, monkeypatch: pytest
             {**good, "modules": [{**base_item, "concurrency": True}]},
             {**good, "modules": [{**base_item, "concurrency": 1.5}]},
             {**good, "modules": [{**base_item, "userIds": ["alice", "bob"], "concurrency": 3}]},
-            {**good, "modules": [{**base_item, "userIds": ["alice"], "concurrency": 1}, {**base_item, "moduleId": "module_b", "macroIds": ["ACT-0015"], "userIds": ["alice"], "concurrency": 1}]},
         ]
         for payload in bad_payloads:
             code, error = post(payload)
@@ -274,6 +273,106 @@ def test_daily_modules_concurrency_random_plan_and_snapshot(tmp_path: Path, monk
             ids = [s["macroId"] for s in business_steps]
             assert len(set(ids)) == 3 and set(ids).issubset(allowed[expected])
             assert all(s["status"] == "completed" for s in business_steps)
+    finally:
+        stop_module_server(server, app)
+
+
+def test_daily_modules_allow_shared_account_across_modules(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    server, app = start_module_server(tmp_path, monkeypatch, login=True, max_browsers=6)
+    base = app.base_url
+    try:
+        app.worker.macro_delay = 0.03
+        app.worker.login_delay = 0.02
+        payload = {
+            "scenarioId": "daily-readonly", "intensity": "light", "seed": 31,
+            "modules": [
+                {"moduleId": "module_a", "macroIds": BASE_DAILY, "userIds": ["alice", "bob"], "concurrency": 2},
+                {"moduleId": "module_b", "macroIds": CLASS_DAILY, "userIds": ["alice", "carol"], "concurrency": 1},
+            ],
+        }
+        code, started = api(base, "POST", "/api/sim/runs", payload)
+        assert code == 202, started
+        sim_id = started["id"]
+        assert started["userCount"] == 3 and started["eligibleCount"] == 6
+        config = started["config"]
+        assert [m["userIds"] for m in config["modules"]] == [["alice", "bob"], ["alice", "carol"]]
+        assert [m["userCount"] for m in config["modules"]] == [2, 2]
+        assert config["concurrencyLimit"] == 3 and config["moduleConcurrencyTotal"] == 3
+        raw_started = app.store.get_simulation(sim_id)
+        assert raw_started is not None and [user["user_id"] for user in raw_started["users"]] == ["alice", "bob", "carol"]
+        assert len({user["run_id"] for user in raw_started["users"]}) == 3
+        final = wait_for(lambda: (lambda s: s if s["status"] in {"completed", "failed", "stopped"} else None)(api(base, "GET", "/api/sim/runs/" + sim_id)[1]), timeout=12)
+        assert final["status"] == "completed", final
+        assert final["metrics"]["selectedUsers"] == 3 and final["metrics"]["completedUsers"] == 3
+        assert final["metrics"]["completedSteps"] == 12 and final["metrics"]["failedSteps"] == 0
+        allowed = {"module_a": set(BASE_DAILY), "module_b": set(CLASS_DAILY)}
+        assert len(app.worker.macro_calls) == 12
+        assert all(mid in allowed[mod] for mid, mod in app.worker.macro_calls)
+        assert app.worker.macro_max.get("module_a", 0) <= 2
+        assert app.worker.macro_max.get("module_b") == 1
+        assert app.worker.macro_total_max <= 3
+        open_users = [str(params.get("userId") or "") for method, params in app.worker.calls if method == "session.open"]
+        assert sorted(open_users) == ["alice", "bob", "carol"]
+        assert app.worker.login_calls == 3 and len(set(app.worker.login_session_ids)) == 3
+        code, audit = api(base, "GET", "/api/sim/runs/" + sim_id + "/audit")
+        assert code == 200
+        by_user = {account["userId"]: account for account in audit["accounts"]}
+        assert set(by_user) == {"alice", "bob", "carol"}
+        for account in by_user.values():
+            business = [step for step in account["steps"] if step["title"] != "登录目标系统"]
+            assert all(step.get("moduleId") for step in business)
+            assert all(step["macroId"] in allowed[step["moduleId"]] for step in business)
+            assert all(left["macroId"] != right["macroId"] for left, right in zip(business, business[1:]))
+        alice = by_user["alice"]
+        assert [step["moduleId"] for step in alice["steps"] if step.get("moduleId")].count("module_a") == 3
+        assert [step["moduleId"] for step in alice["steps"] if step.get("moduleId")].count("module_b") == 3
+        assert alice["moduleId"] == "module_a" and alice["moduleName"] == "模块 A"
+        assert alice["moduleIds"] == ["module_a", "module_b"]
+        assert alice["modules"] == [
+            {"moduleId": "module_a", "moduleName": "模块 A"},
+            {"moduleId": "module_b", "moduleName": "模块 B"},
+        ]
+        assert [step["moduleId"] for step in by_user["bob"]["steps"] if step.get("moduleId")] == ["module_a"] * 3
+        assert [step["moduleId"] for step in by_user["carol"]["steps"] if step.get("moduleId")] == ["module_b"] * 3
+        assert app.runner.list_sessions() == []
+    finally:
+        stop_module_server(server, app)
+
+
+def test_daily_modules_reject_over_limit_unique_accounts_and_total_concurrency(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    server, app = start_module_server(tmp_path, monkeypatch, max_browsers=10)
+    base = app.base_url
+    try:
+        extra = [f"tester-{index:02d}" for index in range(59)]
+        for index, uid in enumerate(extra):
+            status, _ = api(base, "POST", "/api/accounts", {"userId": uid, "role": "操作员", "displayName": f"虚拟账号{index}"})
+            assert status == 201
+        all_ids = ["alice", "bob", "carol", "dave", "erin", "frank", *extra]
+        assert len(all_ids) == 65
+        pools = {"module_a": BASE_DAILY, "module_b": CLASS_DAILY, "module_c": CHANGE_DAILY, "module_d": PROCESS_DAILY}
+        groups = [all_ids[0:17], all_ids[17:34], all_ids[34:50], all_ids[50:65]]
+        too_many = {
+            "scenarioId": "daily-readonly", "intensity": "light", "seed": 5,
+            "modules": [
+                {"moduleId": mid, "macroIds": pools[mid], "userIds": group, "concurrency": 1}
+                for mid, group in zip(("module_a", "module_b", "module_c", "module_d"), groups)
+            ],
+        }
+        code, error = api(base, "POST", "/api/sim/runs", too_many)
+        assert code == 400 and error["error"]["code"] == "INVALID_SIMULATION"
+        assert "64" in error["error"]["message"] and "65" in error["error"]["message"]
+        shared = all_ids[:17]
+        too_concurrent = {
+            "scenarioId": "daily-readonly", "intensity": "light", "seed": 5,
+            "modules": [
+                {"moduleId": mid, "macroIds": pools[mid], "userIds": shared, "concurrency": 17}
+                for mid in ("module_a", "module_b", "module_c", "module_d")
+            ],
+        }
+        code, error = api(base, "POST", "/api/sim/runs", too_concurrent)
+        assert code == 400 and error["error"]["code"] == "INVALID_SIMULATION"
+        assert "并发" in error["error"]["message"] and "68" in error["error"]["message"]
+        assert app.store.list_simulations() == []
     finally:
         stop_module_server(server, app)
 
@@ -461,4 +560,3 @@ def test_daily_pause_blocks_new_module_slot_starts_until_resume(tmp_path: Path, 
         assert app.worker.macro_total_max == 2
     finally:
         stop_module_server(server, app)
-

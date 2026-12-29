@@ -628,12 +628,14 @@ class Store:
             conn.commit()
 
     def start_resident_activity(self, resident_run_id: str, *, user_id: str, run_id: str | None, macro_id: str,
-                                title: str, scheduled_at: str | None, started_at: str) -> int:
+                                title: str, scheduled_at: str | None, started_at: str,
+                                detail: dict[str, Any] | None = None) -> int:
         with self._connect() as conn:
             cursor = conn.execute(
-                "INSERT INTO resident_activities(resident_run_id, user_id, run_id, macro_id, title, status, scheduled_at, started_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (resident_run_id, user_id, run_id, macro_id, title, "running", scheduled_at, started_at),
+                "INSERT INTO resident_activities(resident_run_id, user_id, run_id, macro_id, title, status, scheduled_at, started_at, detail_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (resident_run_id, user_id, run_id, macro_id, title, "running", scheduled_at, started_at,
+                 json.dumps(detail or {}, ensure_ascii=False)),
             )
             conn.commit()
             return int(cursor.lastrowid)

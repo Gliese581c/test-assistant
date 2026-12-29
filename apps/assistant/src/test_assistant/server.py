@@ -11,6 +11,8 @@ import platform
 import re
 import subprocess
 import sys
+import threading
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -19,7 +21,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from . import __version__
 from .accounts import Account, load_accounts_file, match_accounts_identifiers, parse_accounts, parse_accounts_bytes, parse_identifier_rows_bytes, parse_identifier_rows_text, save_accounts_file
 from .action_assets import ActionAssetError, ActionAssetsService, MAX_UPLOAD_BYTES
-from .config import Settings
+from .config import Settings, target_domain_pattern, update_target_config, validate_target_url
 from .llm import LlmConfigError, LlmError, public_llm_config, test_llm_config, update_llm_config
 from .planner import load_planner_config
 from .atomic_actions import public_atomic_action
@@ -73,6 +75,7 @@ class _FileSettings:
 class Application:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self._config_file_lock = threading.Lock()
         self.store = Store(settings.db_path)
         self.standard_sync_error: str | None = None
         try:
@@ -249,7 +252,59 @@ class Application:
         return {"configured": configured, **public}
 
     def update_llm_settings(self, payload: dict[str, Any]) -> None:
-        update_llm_config(_FileSettings(), payload, config_path=self.settings.repo_root / "config.local.json")
+        with self._config_file_lock:
+            update_llm_config(_FileSettings(), payload, config_path=self.settings.repo_root / "config.local.json")
+
+    def _active_target_blockers(self) -> list[str]:
+        try:
+            runtime_tasks = self.store.active_runtime_tasks()
+            runs = self.store.list_runs(200)
+        except Exception as error:
+            LOGGER.exception("failed to inspect active tasks before target update")
+            raise RuntimeError("无法确认是否有运行中任务，请稍后重试") from error
+        blockers: list[str] = []
+        for item in runtime_tasks:
+            if isinstance(item, dict):
+                blockers.append(str(item.get("title") or item.get("id") or "运行中任务"))
+            else:
+                blockers.append(str(item))
+        for run in runs:
+            if isinstance(run, dict) and run.get("status") in {"queued", "running"}:
+                blockers.append(str(run.get("title") or run.get("runId") or "运行中任务"))
+        return blockers
+
+    def update_target_url(self, payload: Any) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ValueError("请求体必须是 JSON 对象")
+        value = validate_target_url(payload.get("targetUrl"))
+        with self._config_file_lock:
+            blockers = self._active_target_blockers()
+            if blockers:
+                names = "、".join(dict.fromkeys(blockers))[:200]
+                raise RuntimeError("存在运行中的任务，暂时不能修改目标地址：" + names)
+            update_target_config(self.settings.repo_root, value)
+            previous = self.settings
+            patterns = tuple(dict.fromkeys((*previous.allowed_domains, target_domain_pattern(value))))
+            updated = replace(
+                previous,
+                target_url=value,
+                allowed_domains=patterns,
+                target_url_source="runtime",
+            )
+            self.settings = updated
+            self.runner.settings = updated
+            self.simulations.settings = updated
+            try:
+                self.runner.close_all_sessions()
+            except Exception as error:
+                LOGGER.exception("failed to close browser sessions after target update")
+                raise RuntimeError(f"目标地址已保存，但关闭已有浏览器会话失败：{error}") from error
+            remaining = self.runner.list_sessions()
+            if remaining:
+                LOGGER.error("browser sessions still open after target update: %s", len(remaining))
+                raise RuntimeError("目标地址已保存，但仍有浏览器会话未能关闭，请稍后重试")
+            LOGGER.info("target url updated and existing browser sessions closed")
+            return {"targetUrl": updated.target_url, "loginEnabled": updated.login is not None}
 
     def test_llm_connection(self) -> dict[str, Any]:
         return test_llm_config(load_planner_config(self.settings.repo_root))
@@ -947,6 +1002,16 @@ class RequestHandler(BaseHTTPRequestHandler):
                 raise ApiError(400, "INVALID_RUNTIME", str(error)) from error
             except RuntimeError as error:
                 raise ApiError(409, "RUNTIME_UPDATE_FAILED", str(error)) from error
+            self._send_json(200, updated)
+            return
+        if path == "/api/settings/target":
+            body = self._read_json()
+            try:
+                updated = self.app.update_target_url(body)
+            except ValueError as error:
+                raise ApiError(400, "INVALID_TARGET_URL", str(error)) from error
+            except RuntimeError as error:
+                raise ApiError(409, "TARGET_UPDATE_FAILED", str(error)) from error
             self._send_json(200, updated)
             return
         if path == "/api/settings/llm":

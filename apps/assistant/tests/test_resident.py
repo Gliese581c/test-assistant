@@ -60,7 +60,6 @@ def test_resident_module_payload_validation_and_defaults(tmp_path: Path, monkeyp
             {**good, "modules": [{**base_item, "userIds": ["alice"], "concurrency": True}]},
             {**good, "modules": [{**base_item, "userIds": ["alice"], "concurrency": 0}]},
             {**good, "modules": [{**base_item, "concurrency": 3}]},
-            {**good, "modules": [base_item, {"moduleId": "module_b", "macroIds": CAL["module_b"][:2], "userIds": ["bob", "carol"], "concurrency": 1}]},
             {"accountSource": "daily-sample", "modules": [{"moduleId": "module_a", "macroIds": CAL["module_a"][:2], "concurrency": 1}]},
             {"accountSource": "daily-sample", "dailyRunId": "sim-not-found", "modules": [{"moduleId": "module_a", "macroIds": CAL["module_a"][:2], "concurrency": 1}]},
         ]
@@ -160,6 +159,175 @@ def test_resident_modules_schedule_activity_semaphore_online_slots_pause_stop(tm
         assert stopped["modules"][0]["online"] == 0 and stopped["modules"][0]["executing"] == 0 and stopped["modules"][0]["waiting"] == 0
         assert all(a["status"] == "stopped" for a in stopped["accounts"])
         assert api(base, "GET", "/api/resident/active")[1]["run"] is None
+    finally:
+        stop_module_server(server, app)
+
+
+def test_resident_modules_reject_over_limit_unique_accounts_and_total_concurrency(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    server, app = start_module_server(tmp_path, monkeypatch, max_browsers=2)
+    base = app.base_url
+    try:
+        tune_resident(app)
+        extra = [f"tester-{index:02d}" for index in range(59)]
+        for index, uid in enumerate(extra):
+            status, _ = api(base, "POST", "/api/accounts", {"userId": uid, "role": "操作员", "displayName": f"虚拟账号{index}"})
+            assert status == 201
+        all_ids = ["alice", "bob", "carol", "dave", "erin", "frank", *extra]
+        assert len(all_ids) == 65
+        pools = {mid: CAL[mid][:2] for mid in ("module_a", "module_b", "module_c", "module_d")}
+        groups = [all_ids[0:17], all_ids[17:34], all_ids[34:50], all_ids[50:65]]
+        too_many = {
+            "accountSource": "custom",
+            "modules": [
+                {"moduleId": mid, "macroIds": pools[mid], "userIds": group, "concurrency": 1}
+                for mid, group in zip(("module_a", "module_b", "module_c", "module_d"), groups)
+            ],
+        }
+        code, error = api(base, "POST", "/api/resident/runs", too_many)
+        assert code == 400 and error["error"]["code"] == "INVALID_RESIDENT"
+        assert "64" in error["error"]["message"] and "65" in error["error"]["message"]
+        shared = all_ids[:17]
+        too_concurrent = {
+            "accountSource": "custom",
+            "modules": [
+                {"moduleId": mid, "macroIds": pools[mid], "userIds": shared, "concurrency": 17}
+                for mid in ("module_a", "module_b", "module_c", "module_d")
+            ],
+        }
+        code, error = api(base, "POST", "/api/resident/runs", too_concurrent)
+        assert code == 400 and error["error"]["code"] == "INVALID_RESIDENT"
+        assert "并发" in error["error"]["message"] and "68" in error["error"]["message"]
+        assert app.store.list_resident_runs() == []
+        assert app.runner.max_browsers == 2 and app.runner.list_sessions() == []
+        assert api(base, "GET", "/api/resident/active")[1]["run"] is None
+    finally:
+        stop_module_server(server, app)
+
+
+def test_resident_overlapping_accounts_rotate_modules_with_per_module_concurrency(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    server, app = start_module_server(tmp_path, monkeypatch, login=True, max_browsers=2)
+    base = app.base_url
+    try:
+        tune_resident(app, interval=(180, 220), initial=10, jitter_ms=0, backoff=(10, 20), poll=0.01)
+        app.worker.login_delay = 0.02
+        app.worker.macro_delay = 0.05
+        macros_a = CAL["module_a"][:3]
+        macros_b = CAL["module_b"][:3]
+        payload = {
+            "accountSource": "custom", "title": "重叠账号模块轮转", "seed": 13,
+            "modules": [
+                {"moduleId": "module_a", "macroIds": macros_a, "userIds": ["alice", "bob"], "concurrency": 1},
+                {"moduleId": "module_b", "macroIds": macros_b, "userIds": ["alice", "carol"], "concurrency": 1},
+            ],
+        }
+        code, started = api(base, "POST", "/api/resident/runs", payload)
+        assert code == 202, started
+        rid = started["run"]["id"]
+        run = started["run"]
+        assert run["poolSize"] == 3 and run["concurrencyTotal"] == 2 and run["moduleMode"] is True
+        assert run["originalMaxBrowsers"] == 2 and run["raisedMaxBrowsers"] is True and run["currentMaxBrowsers"] == 3
+        assert started["config"]["modules"][0]["userIds"] == ["alice", "bob"]
+        assert started["config"]["modules"][1]["userIds"] == ["alice", "carol"]
+        assert len(started["accounts"]) == 3
+        assert {account["userId"]: account["moduleIds"] for account in started["accounts"]} == {
+            "alice": ["module_a", "module_b"], "bob": ["module_a"], "carol": ["module_b"],
+        }
+        assert {account["userId"]: account["moduleId"] for account in started["accounts"]} == {
+            "alice": "module_a", "bob": "module_a", "carol": "module_b",
+        }
+        wait_for(lambda: (lambda s: s if len(s["accounts"]) == 3 and all(a["status"] == "active" and a["sessionOnline"] for a in s["accounts"]) else None)(api(base, "GET", "/api/resident/runs/" + rid)[1]), timeout=8, interval=0.02)
+        snap = wait_for(
+            lambda: (lambda s: s if len(s["accounts"]) == 3 and all(a["activitiesCompleted"] >= 2 for a in s["accounts"]) and any(a["userId"] == "alice" and a["activitiesCompleted"] >= 4 for a in s["accounts"]) else None)(api(base, "GET", "/api/resident/runs/" + rid)[1]),
+            timeout=12, interval=0.02,
+        )
+        assert len(app.runner.list_sessions()) == 3 and app.runner.max_browsers == 3 and app.worker.max_sessions == 3
+        open_users = [str(params.get("userId") or "") for method, params in app.worker.calls if method == "session.open"]
+        assert sorted(open_users) == ["alice", "bob", "carol"]
+        assert app.worker.login_calls == 3 and len(set(app.worker.login_session_ids)) == 3
+        assert app.worker.macro_max.get("module_a", 0) <= 1 and app.worker.macro_max.get("module_b", 0) <= 1
+        assert app.worker.macro_total_max <= 2
+        assert snap["run"]["onlineAccounts"] == 3
+        assert len(snap["modules"]) == 2
+        for item in snap["modules"]:
+            assert item["online"] == 2 and item["executing"] <= 1
+        code, audit = api(base, "GET", "/api/resident/runs/" + rid + "/audit")
+        assert code == 200
+        audit_by_user = {account["userId"]: account for account in audit["accounts"]}
+        alice = audit_by_user["alice"]
+        assert alice["moduleIds"] == ["module_a", "module_b"]
+        steps = alice["steps"]
+        assert len(steps) >= 4 and all(step.get("moduleId") for step in steps)
+        module_order = [step["moduleId"] for step in steps]
+        assert set(module_order) == {"module_a", "module_b"}
+        assert all(left != right for left, right in zip(module_order, module_order[1:]))
+        assert all(step["macroId"] in set(macros_a if step["moduleId"] == "module_a" else macros_b) for step in steps)
+        assert all(left["macroId"] != right["macroId"] for left, right in zip(steps, steps[1:]))
+        bob_steps = audit_by_user["bob"]["steps"]
+        carol_steps = audit_by_user["carol"]["steps"]
+        assert bob_steps and all(step["moduleId"] == "module_a" and step["macroId"] in set(macros_a) for step in bob_steps)
+        assert carol_steps and all(step["moduleId"] == "module_b" and step["macroId"] in set(macros_b) for step in carol_steps)
+        assert all(mid in set(macros_a) for mid, mod in app.worker.macro_calls if mod == "module_a")
+        assert all(mid in set(macros_b) for mid, mod in app.worker.macro_calls if mod == "module_b")
+        code, stopped = api(base, "POST", "/api/resident/runs/" + rid + "/stop", {})
+        assert code == 200 and stopped["run"]["status"] == "stopped"
+        assert app.runner.max_browsers == 2 and app.worker.max_sessions == 2 and app.runner.list_sessions() == []
+    finally:
+        stop_module_server(server, app)
+
+
+def test_resident_daily_sample_reuses_overlapping_module_membership(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    server, app = start_module_server(tmp_path, monkeypatch, max_browsers=3)
+    base = app.base_url
+    try:
+        tune_resident(app, interval=(160, 190), initial=10)
+        app.worker.macro_delay = 0.02
+        daily_payload = {
+            "scenarioId": "daily-readonly", "intensity": "light", "seed": 41,
+            "modules": [
+                {"moduleId": "module_a", "macroIds": BASE_DAILY, "userIds": ["alice", "bob"], "concurrency": 1},
+                {"moduleId": "module_b", "macroIds": CLASS_DAILY, "userIds": ["alice", "carol"], "concurrency": 2},
+            ],
+        }
+        code, daily = api(base, "POST", "/api/sim/runs", daily_payload)
+        assert code == 202, daily
+        daily_id = daily["id"]
+        daily_done = wait_for(lambda: (lambda s: s if s["status"] == "completed" else None)(api(base, "GET", "/api/sim/runs/" + daily_id)[1]), timeout=10)
+        assert daily_done["userCount"] == 3
+        assert [module["userIds"] for module in daily_done["config"]["modules"]] == [["alice", "bob"], ["alice", "carol"]]
+        macros_a = CAL["module_a"][:2]
+        macros_b = CAL["module_b"][:2]
+        sample_req = {
+            "accountSource": "daily-sample", "dailyRunId": daily_id, "title": "重叠样本沿用", "seed": 11,
+            "modules": [
+                {"moduleId": "module_a", "macroIds": macros_a, "concurrency": 1},
+                {"moduleId": "module_b", "macroIds": macros_b, "concurrency": 2},
+            ],
+        }
+        code, started = api(base, "POST", "/api/resident/runs", sample_req)
+        assert code == 202, started
+        rid = started["run"]["id"]
+        assert started["run"]["poolSize"] == 3 and started["run"]["concurrencyTotal"] == 3
+        assert started["config"]["modules"][0]["userIds"] == ["alice", "bob"]
+        assert started["config"]["modules"][1]["userIds"] == ["alice", "carol"]
+        assert {account["userId"]: account["moduleIds"] for account in started["accounts"]} == {
+            "alice": ["module_a", "module_b"], "bob": ["module_a"], "carol": ["module_b"],
+        }
+        snap = wait_for(
+            lambda: (lambda s: s if len(s["accounts"]) == 3 and all(a["status"] == "active" and a["sessionOnline"] for a in s["accounts"]) and any(a["userId"] == "alice" and a["activitiesCompleted"] >= 2 for a in s["accounts"]) else None)(api(base, "GET", "/api/resident/runs/" + rid)[1]),
+            timeout=12, interval=0.02,
+        )
+        assert len(app.runner.list_sessions()) == 3 and app.runner.max_browsers == 3
+        assert snap["run"]["onlineAccounts"] == 3
+        code, audit = api(base, "GET", "/api/resident/runs/" + rid + "/audit")
+        assert code == 200
+        audit_by_user = {account["userId"]: account for account in audit["accounts"]}
+        alice = audit_by_user["alice"]
+        module_ids = [step["moduleId"] for step in alice["steps"]]
+        assert set(module_ids) == {"module_a", "module_b"}
+        assert all(step["macroId"] in set(macros_a if step["moduleId"] == "module_a" else macros_b) for step in alice["steps"])
+        assert audit_by_user["bob"]["moduleIds"] == ["module_a"] and audit_by_user["carol"]["moduleIds"] == ["module_b"]
+        code, stopped = api(base, "POST", "/api/resident/runs/" + rid + "/stop", {})
+        assert code == 200 and stopped["run"]["status"] == "stopped" and app.runner.list_sessions() == []
     finally:
         stop_module_server(server, app)
 

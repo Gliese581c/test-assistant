@@ -22,7 +22,7 @@ Python 入口：`apps/assistant/run.py`（`test_assistant.cli.main`）。参数�
 | `--port` | — | 默认 8765，`0` 临时端口 |
 | `--data-dir` | `TEST_ASSISTANT_DATA_DIR` | 默认 `<repo>/.test-assistant` |
 | `--accounts` | `TEST_ASSISTANT_ACCOUNTS_FILE` | 默认 `<data-dir>/accounts.local.tsv` |
-| `--target-url` | `TEST_ASSISTANT_TARGET_URL` | 目标系统地址，默认 `https://app.example.invalid/index`；来源自动加入允许域 |
+| `--target-url` | `TEST_ASSISTANT_TARGET_URL` | 目标系统地址，默认占位地址；页头可配置并保存到 `config.local.json` 顶层 `targetUrl`（优先级：显式参数 > 环境变量 > 文件 > 默认）；来源自动加入允许域 |
 | `--login` | `TEST_ASSISTANT_LOGIN` | 自动登录选择器 JSON 或 `off`；默认匹配 目标系统 登录页占位符 |
 | `--dwell` | `TEST_ASSISTANT_DWELL` | JSON 分布或 `off`；默认 uniform 800–2500ms |
 | `--max-browsers` | `TEST_ASSISTANT_MAX_BROWSERS` | 并发会话上限 1–64，默认 2 |
@@ -30,6 +30,8 @@ Python 入口：`apps/assistant/run.py`（`test_assistant.cli.main`）。参数�
 | `--headed` | `TEST_ASSISTANT_HEADLESS=0` | 可见 Chrome 调试，默认无头 |
 
 Worker 环境变量仍由控制面传入：`TEST_ASSISTANT_MAX_BROWSERS`、`TEST_ASSISTANT_ARTIFACT_DIR`、`TEST_ASSISTANT_HEADLESS`、`TEST_ASSISTANT_CHROME_PATH`。
+
+页头目标地址 chip（未配置时显示“去配置”）打开配置弹层，保存调用 `PUT /api/settings/target`（`{targetUrl}`）。服务端拒绝占位/非法地址与运行中修改（400/409），原子写入 `config.local.json` 并保留其它键，立即更新后续新建会话的允许域与登录目标；旧浏览器会话在保存时关闭。重启后文件优先于默认值，显式启动参数/环境变量仍优先。
 
 ## 账号清单接入
 
