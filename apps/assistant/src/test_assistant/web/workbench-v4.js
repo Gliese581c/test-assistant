@@ -121,8 +121,8 @@
       state.cardConfigUi.accounts = list;
       state.cardConfigUi.accountsError = "";
     } catch (error) {
+      // Keep the last good pool (or null) so a transient read failure cannot sanitize and erase saved module account selections.
       state.cardConfigUi.accountsError = error.message || String(error);
-      if (!Array.isArray(state.moduleAccounts)) state.moduleAccounts = [];
     }
     return state.moduleAccounts;
   }
@@ -1113,8 +1113,12 @@
     (ui.draft.modules || []).forEach((m) => { if (m && m.moduleId !== moduleId && Array.isArray(m.userIds)) m.userIds.forEach((id) => usedByOthers.add(id)); });
     let ids = Array.isArray(entry.userIds) ? entry.userIds.slice() : [];
     const desired = Math.max(0, Math.floor(Number(target) || 0));
-    if (desired > ids.length) return ids.length;
     if (desired < ids.length) ids = ids.slice(0, desired);
+    while (ids.length < desired) {
+      const next = pool.find((id) => !ids.includes(id) && !usedByOthers.has(id));
+      if (!next) break;
+      ids.push(next);
+    }
     entry.userIds = ids;
     entry.enabled = ids.length > 0;
     clampEntryConcurrency(entry);
@@ -1589,9 +1593,9 @@
     if (!def || !entry) return "";
     const current = new Set(Array.isArray(entry.userIds) ? entry.userIds : []);
     const total = (ui.draft.modules || []).reduce((sum, m) => sum + (Array.isArray(m && m.userIds) ? m.userIds.length : 0), 0);
-    const head = '<div class="cfg-panel-head"><strong>选择账号 · ' + esc(def.name) + '</strong><span class="tiny soft">已选 ' + current.size + ' 人 · 账号池 ' + total + ' / ' + moduleLimits().maxAccounts + '</span><button type="button" class="link-btn" data-action="cfg-close-module-accounts">收起</button></div>';
-    if (ui.accountsLoading) return '<div class="cfg-module-panel cfg-account-picker" role="group" aria-label="为' + esc(def.name) + '选择账号">' + head + '<div class="cfg-account-note">正在读取账号清单…</div></div>';
-    if (ui.accountsError) return '<div class="cfg-module-panel cfg-account-picker" role="group" aria-label="为' + esc(def.name) + '选择账号">' + head + '<div class="cfg-account-note warning">账号清单读取失败：' + esc(ui.accountsError) + '</div></div>';
+    const head = '<div class="cfg-panel-head"><strong>指定账号 · ' + esc(def.name) + '</strong><span class="tiny soft">已选 ' + current.size + ' 人 · 账号池 ' + total + ' / ' + moduleLimits().maxAccounts + '</span><button type="button" class="link-btn" data-action="cfg-close-module-accounts">收起</button></div>';
+    if (ui.accountsLoading) return '<div class="cfg-module-panel cfg-account-picker" role="group" aria-label="为' + esc(def.name) + '指定账号">' + head + '<div class="cfg-account-note">正在读取账号清单…</div></div>';
+    if (ui.accountsError) return '<div class="cfg-module-panel cfg-account-picker" role="group" aria-label="为' + esc(def.name) + '指定账号">' + head + '<div class="cfg-account-note warning">账号清单读取失败：' + esc(ui.accountsError) + '</div></div>';
     const accounts = accountPool();
     const query = (ui.accountSearch || "").trim().toLowerCase();
     const rows = accounts.filter((a) => !query || [a.userId, a.displayName || "", a.role || ""].join(" ").toLowerCase().includes(query));
@@ -1635,7 +1639,7 @@
     } else {
       areaHtml = '<div class="cfg-account-hint">' + dot("blue") + '<span>按账号或姓名批量选中本模块账号；已属其他模块的账号会跳过。</span></div>';
     }
-    return '<div class="cfg-module-panel cfg-account-picker" role="group" aria-label="为' + esc(def.name) + '选择账号">' + head + toolbar + busyHtml + errorHtml + areaHtml + '<div class="cfg-account-list">' + rowHtml + '</div></div>';
+    return '<div class="cfg-module-panel cfg-account-picker" role="group" aria-label="为' + esc(def.name) + '指定账号">' + head + toolbar + busyHtml + errorHtml + areaHtml + '<div class="cfg-account-list">' + rowHtml + '</div></div>';
   }
   function renderModuleRows(draft, card, lockSample) {
     const ui = state.cardConfigUi;
@@ -1660,7 +1664,12 @@
       if (sm) {
         accountCell = '<div class="cfg-module-cell accounts locked" data-label="账号人数"><div class="cfg-account-count-readonly" aria-label="' + esc(def.name + "账号人数 " + fmtCount(sm.userCount) + " 人，已锁定") + '"><strong>' + fmtCount(sm.userCount) + '</strong> 人 · 已锁定</div><div class="cfg-module-lock">随样本沿用</div></div>';
       } else {
-        accountCell = '<div class="cfg-module-cell accounts" data-label="账号"><div class="cfg-account-count-readonly" aria-label="' + esc(def.name + (accountsCount ? "已选账号 " + fmtCount(accountsCount) + " 人" : "尚未选择账号")) + '"><strong>' + (accountsCount ? fmtCount(accountsCount) : "未选择") + '</strong>' + (accountsCount ? " 人" : "") + '</div><div class="cfg-account-cell-links"><button type="button" class="link-btn cfg-module-link" data-action="cfg-open-module-accounts" data-value="' + esc(def.id) + '">' + (ui.accountModuleId === def.id ? "收起账号选择 ›" : (accountsCount ? "修改账号 ›" : "选择账号 ›")) + '</button></div></div>';
+        const maxCount = draftModuleMaxAccountCount(def.id);
+        accountCell = '<div class="cfg-module-cell accounts" data-label="账号人数"><div class="cfg-num-stepper cfg-account-stepper" role="group" aria-label="' + esc(def.name + "账号人数") + '">' +
+          '<button type="button" class="step-btn" data-action="cfg-module-accounts-dec" data-value="' + esc(def.id) + '" aria-label="减少' + esc(def.name) + '账号人数"' + (accountsCount <= 0 ? " disabled" : "") + '>−</button>' +
+          '<input id="cfg-account-count-' + esc(def.id) + '" class="cfg-num-input cfg-account-count-input" type="number" inputmode="numeric" min="0" max="' + maxCount + '" step="1" value="' + esc(String(accountsCount)) + '" data-module-account-count="' + esc(def.id) + '" aria-label="' + esc(def.name + "账号人数") + '" title="可直接输入账号人数，或点“指定账号 ›”手工选择">' +
+          '<button type="button" class="step-btn" data-action="cfg-module-accounts-inc" data-value="' + esc(def.id) + '" aria-label="增加' + esc(def.name) + '账号人数"' + (accountsCount >= maxCount ? " disabled" : "") + '>＋</button>' +
+          '</div><div class="cfg-account-cell-links"><button type="button" class="link-btn cfg-module-link" data-action="cfg-open-module-accounts" data-value="' + esc(def.id) + '">' + (ui.accountModuleId === def.id ? "收起账号选择 ›" : "指定账号 ›") + '</button>' + (enabled ? "" : '<span class="tiny soft">未启用</span>') + '</div></div>';
       }
       const rawConc = Number(entry.concurrency);
       const conc = accountsCount > 0 ? (Number.isInteger(rawConc) && rawConc >= 1 ? Math.min(64, rawConc) : 1) : 1;
@@ -1676,13 +1685,13 @@
     const defs = moduleDefs();
     const parts = []; let total = 0;
     defs.forEach((def) => { const ids = moduleReviewMacroIds(def, "daily"); if (ids.length) { total += ids.length; parts.push(def.name + " " + ids.length + " 个（" + ids.join("、") + "）"); } });
-    return '<div class="cfg-notes"><div class="cfg-note-line">' + dot("blue") + '<span>每个模块需分别选择宏和账号；未选择的模块不参与本次模拟。</span></div><div class="cfg-note-line">' + dot("blue") + '<span>选中宏与账号后方可编辑并发 N；同一账号只能属于一个模块，并发 N 不能超过已选账号数。</span></div><div class="cfg-note-line">' + dot("blue") + '<span>账号只通过「选择账号 ›」加入：沿用现有选择面板，可搜索账号、上传 Excel 或粘贴名单。</span></div>' + (total ? '<div class="cfg-note-line amber">' + dot("amber") + '<span>待复核 ' + total + ' 个暂按建议归属：' + esc(parts.join("；")) + '。</span></div>' : "") + '</div>';
+    return '<div class="cfg-notes"><div class="cfg-note-line">' + dot("blue") + '<span>每个模块需分别选择宏和账号；0 人表示该模块不启用且不参与本次模拟。</span></div><div class="cfg-note-line">' + dot("blue") + '<span>账号人数可直接用 −/＋ 从可模拟账号池按顺序补齐，或点“指定账号 ›”手工精确选择（支持搜索、上传 Excel 或粘贴名单）；人数减少时并发 N 自动钳制到不超过人数。</span></div><div class="cfg-note-line">' + dot("blue") + '<span>账号人数可多于并发 N：同一模块同时最多 N 个账号执行宏，其余账号排队等待；同一账号只能属于一个模块。</span></div>' + (total ? '<div class="cfg-note-line amber">' + dot("amber") + '<span>待复核 ' + total + ' 个暂按建议归属：' + esc(parts.join("；")) + '。</span></div>' : "") + '</div>';
   }
   function renderResidentNotesHtml() {
     const defs = moduleDefs(); const limits = moduleLimits();
     let totalCal = 0; let revTotal = 0; const parts = [];
     defs.forEach((def) => { totalCal += moduleMacroIds(def, "resident").length; const ids = moduleReviewMacroIds(def, "resident"); if (ids.length) { revTotal += ids.length; parts.push(def.name + " " + ids.join("、")); } });
-    return '<div class="cfg-notes"><div class="cfg-note-line">' + dot("blue") + '<span>每个账号只属于 1 个模块；每账号每次完成后在 29–31 分钟内独立随机下一次（均值 30 分钟）。请用“选择账号 ›”手工选择本模块账号，可用搜索、上传或粘贴名单；未选择账号的模块不启用，总数 ≤' + limits.maxAccounts + '。</span></div>' + (totalCal ? '<div class="cfg-note-line amber">' + dot("amber") + '<span>常驻仅用已校准 G0/P0/P1 共 ' + totalCal + ' 个；' + (revTotal ? '其中待复核 ' + revTotal + ' 个（' + esc(parts.join("；")) + '）暂按建议归属计入各模块，': "") + '其余 ' + (totalCal - revTotal) + ' 个已确认。</span></div>' : "") + '</div>';
+    return '<div class="cfg-notes"><div class="cfg-note-line">' + dot("blue") + '<span>每个账号只属于 1 个模块；每账号每次完成后在 29–31 分钟内独立随机下一次（均值 30 分钟）。账号人数可用 −/＋ 从可模拟账号池按顺序补齐或点“指定账号 ›”手工精确选择（支持搜索、上传 Excel 或粘贴名单）；0 人表示该模块不启用，总数 ≤' + limits.maxAccounts + '。</span></div>' + (totalCal ? '<div class="cfg-note-line amber">' + dot("amber") + '<span>常驻仅用已校准 G0/P0/P1 共 ' + totalCal + ' 个；' + (revTotal ? '其中待复核 ' + revTotal + ' 个（' + esc(parts.join("；")) + '）暂按建议归属计入各模块，': "") + '其余 ' + (totalCal - revTotal) + ' 个已确认。</span></div>' : "") + '</div>';
   }
   function renderProfileNoteHtml() {
     return '<div class="cfg-profile-note">' + dot("blue") + '<div><div class="cfg-profile-note-title">画像 · 开始只读模拟时随机分配</div><div class="tiny soft">本次参与账号随机分配到五类画像；一次运行内固定，不写回账号清单。</div></div></div>';
@@ -1731,15 +1740,15 @@
         else if (Number(sample.userCount || 0) > limits.maxAccounts) banner = '<div class="cfg-account-note warning">最近日常样本有 ' + fmtCount(sample.userCount) + ' 人，超过常驻上限 ' + limits.maxAccounts + '；请改用“自定义分配”或将日常样本调小。</div>';
         else if (!smods.length) banner = '<div class="cfg-account-note warning">最近日常样本没有可沿用的模块归属（可能由旧版本创建）；请先运行一次新的日常只读任务，或改用“自定义分配”。</div>';
         else banner = '<div class="cfg-account-note cfg-sample-banner"><div class="cfg-sample-title">最近日常样本 · ' + fmtCount(sample.userCount) + ' 人 · ' + smods.length + ' 个模块</div>' + chip("账号与模块已锁定", "green") + '<div class="tiny soft">账号及各自所属模块沿用最近完成的日常样本并锁定；下方并发 N 与宏范围仍可调整。</div></div>';
-        const rows = smods.length ? '<div class="cfg-section-head cfg-resident-section-head"><span class="cfg-section-title">按模块配置并发与宏</span><span class="tiny soft">账号归属来自日常样本 · 已锁定</span></div><div class="cfg-module-head"><span>功能模块</span><span>宏范围</span><span>账号</span><span>并发 N</span></div>' + renderModuleRows(draft, card, smods) : "";
+        const rows = smods.length ? '<div class="cfg-section-head cfg-resident-section-head"><span class="cfg-section-title">按模块配置并发与宏</span><span class="tiny soft">账号归属来自日常样本 · 已锁定</span></div><div class="cfg-module-head"><span>功能模块</span><span>宏范围</span><span>账号人数</span><span>并发 N</span></div>' + renderModuleRows(draft, card, smods) : "";
         body = '<div class="cfg-section">' + tabs + banner + rows + renderModuleMacroPanel(ui, card) + '</div>' + renderResidentNotesHtml() + renderModuleSummaryBoxes(card, draft);
       } else {
         const totals = moduleTotals(draft, "resident");
-        body = '<div class="cfg-section">' + tabs + '<div class="cfg-account-note cfg-custom-banner"><div><span class="cfg-custom-title">自定义分配账号 · ' + fmtCount(totals.accounts) + ' 人</span> ' + chip("每账号仅属 1 个模块", "blue") + '</div><div class="tiny soft">请用各模块“选择账号 ›”手工选择账号，可用搜索、上传或粘贴名单；已在其他模块的账号不可重复选择，账号池合计不超过 ' + limits.maxAccounts + ' 人，0 人表示该模块不启用。</div></div><div class="cfg-section-head cfg-resident-section-head"><span class="cfg-section-title">按模块配置并发与宏</span><span class="tiny soft">账号池 ' + fmtCount(totals.accounts) + ' / ' + limits.maxAccounts + ' 人</span></div><div class="cfg-module-head"><span>功能模块</span><span>宏范围</span><span>账号</span><span>并发 N</span></div>' + renderModuleRows(draft, card, null) + renderModuleMacroPanel(ui, card) + renderModuleAccountPanel(ui, card) + '</div>' + renderResidentNotesHtml() + renderModuleSummaryBoxes(card, draft);
+        body = '<div class="cfg-section">' + tabs + '<div class="cfg-account-note cfg-custom-banner"><div><span class="cfg-custom-title">自定义分配账号 · ' + fmtCount(totals.accounts) + ' 人</span> ' + chip("每账号仅属 1 个模块", "blue") + '</div><div class="tiny soft">可直接用各模块“账号人数” −/＋ 从可模拟账号池按顺序补齐，或点“指定账号 ›”手工精确选择（支持搜索、上传 Excel 或粘贴名单）；已在其他模块的账号不可重复选择，账号池合计不超过 ' + limits.maxAccounts + ' 人，0 人表示该模块不启用。</div></div><div class="cfg-section-head cfg-resident-section-head"><span class="cfg-section-title">按模块配置并发与宏</span><span class="tiny soft">账号池 ' + fmtCount(totals.accounts) + ' / ' + limits.maxAccounts + ' 人</span></div><div class="cfg-module-head"><span>功能模块</span><span>宏范围</span><span>账号人数</span><span>并发 N</span></div>' + renderModuleRows(draft, card, null) + renderModuleMacroPanel(ui, card) + renderModuleAccountPanel(ui, card) + '</div>' + renderResidentNotesHtml() + renderModuleSummaryBoxes(card, draft);
       }
     } else {
       const totals = moduleTotals(draft, "daily");
-      body = '<div class="cfg-section"><div class="cfg-section-head"><span class="cfg-section-title">功能模块</span><span class="tiny soft">' + moduleDefs().length + ' 个模块 · 仅已配置的模块参与模拟</span></div><div class="cfg-module-head"><span>功能模块</span><span>宏</span><span>账号</span><span>并发 N</span></div>' + renderModuleRows(draft, card, null) + renderModuleMacroPanel(ui, card) + renderModuleAccountPanel(ui, card) + '</div>' + renderDailyNotesHtml() + renderProfileNoteHtml() + renderModuleSummaryBoxes(card, draft);
+      body = '<div class="cfg-section"><div class="cfg-section-head"><span class="cfg-section-title">功能模块</span><span class="tiny soft">' + moduleDefs().length + ' 个模块 · 仅已配置的模块参与模拟</span></div><div class="cfg-module-head"><span>功能模块</span><span>宏</span><span>账号人数</span><span>并发 N</span></div>' + renderModuleRows(draft, card, null) + renderModuleMacroPanel(ui, card) + renderModuleAccountPanel(ui, card) + '</div>' + renderDailyNotesHtml() + renderProfileNoteHtml() + renderModuleSummaryBoxes(card, draft);
     }
     const blankDraft = !(draft.modules || []).some((m) => m && Array.isArray(m.userIds) && m.userIds.length);
     const footerHint = "仅作用于" + (isResident ? "常驻" : "日常") + "卡片 · 取消 / Esc 不保存";

@@ -239,6 +239,7 @@ def test_daily_modules_concurrency_random_plan_and_snapshot(tmp_path: Path, monk
         assert started["userCount"] == 5
         config = started["config"]
         assert config["moduleMode"] is True and config["concurrencyLimit"] == 3
+        assert config["accountSource"] == "modules" and config["profileSource"] == "random-at-start", "configured accounts are exact; only profile layers and macro picks are random"
         stored_modules = config["modules"]
         assert [m["moduleId"] for m in stored_modules] == ["module_a", "module_b", "module_c"]
         assert [m["moduleName"] for m in stored_modules] == ["模块 A", "模块 B", "模块 C"]
