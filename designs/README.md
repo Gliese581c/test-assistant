@@ -6,28 +6,28 @@
 
 OpenPencil 0.19.0 实际制作的可编辑稿、预览，以及从同一套画板生成的可点击原型：
 
-- 干净设计文件（单页）：[action-asset-center.fig](./action-asset-center.fig)
-- 可点击原型（单文件自包含 HTML）：[action-asset-center-prototype.html](./action-asset-center-prototype.html)
+- 干净设计文件（单页，仅本地）：`action-asset-center.fig`
+- 可点击原型（单文件自包含 HTML，仅本地）：`action-asset-center-prototype.html`
 - 工作页：`动作资产中心 · 交互设计`，共 10 个画板。
 
 | 画板 | 预览 | 交互/状态 |
 |---|---|---|
-| 01 宏目录 | [PNG](./preview-action-asset-01-macro-catalog.png) | 4 个分段页签、指标概览、搜索/筛选、只读宏卡片与模块/批次/校准/待复核/绑定状态；写入宏不进入目录 |
-| 02 标准动作字典 | [PNG](./preview-action-asset-02-dictionary.png) | 字典表格、筛选、选中行与详情抽屉；显示只读宏、写入宏、仅字典动作及未命中状态 |
-| 03 功能模块维护 | [PNG](./preview-action-asset-03-modules.png) | 左侧可拖拽/键盘排序的模块列表，右侧可编辑名称/说明/颜色、模板块内宏归属；模块标识不可改，并发不写进模块 |
-| 04 关键确认交互 | [PNG](./preview-action-asset-04-interactions.png) | 移入已有归属宏的确认（从模块 A 移到模块 B、保存后生效）与放弃未保存更改的确认，默认安全项均明确 |
-| 05 导入向导 · ① 选择数据包 | [PNG](./preview-action-asset-05-choose.png) | 拖拽/点击选包、包内文件结构、随包恢复与保留本机配置的边界、脱敏确认 |
-| 06 导入向导 · ② 校验阻断 | [PNG](./preview-action-asset-06-validate.png) | 阻断错误（含脚本错误定位与代码行）与警告分层；有阻断项时下一步禁用，当前版本不写入 |
-| 07 导入向导 · ③ 差异预览与按包还原 | [PNG](./preview-action-asset-07-diff.png) | 默认「按包完全还原」、次要「合并更新」；四类资产变更概览、宏脚本 diff、将被移除的 12 项本地内容及警示确认、自动快照说明 |
-| 08 导入完成 · 版本历史与回滚 | [PNG](./preview-action-asset-08-success.png) | 成功摘要与快捷入口、当前生效版本快照、版本历史、恢复版本与撤销本次导入 |
-| 09 紧凑视口 1100×690 | [PNG](./preview-action-asset-09-compact.png) | 顶栏、页签、筛选与 2×2 宏卡片在 1100×690 下重排；操作目标保持 ≥24px |
-| 10 边界状态 | [PNG](./preview-action-asset-10-edge-states.png) | 运行中禁用导入并提示先停止模拟；目录为空时给出导入/样例入口与包结构说明 |
+| 01 宏目录 | `preview-action-asset-01-macro-catalog.png` | 4 个分段页签、指标概览、搜索/筛选、只读宏卡片与模块/批次/校准/待复核/绑定状态；写入宏不进入目录 |
+| 02 标准动作字典 | `preview-action-asset-02-dictionary.png` | 字典表格、筛选、选中行与详情抽屉；显示只读宏、写入宏、仅字典动作及未命中状态 |
+| 03 功能模块维护 | `preview-action-asset-03-modules.png` | 左侧可拖拽/键盘排序的模块列表，右侧可编辑名称/说明/颜色、模板块内宏归属；模块标识不可改，并发不写进模块 |
+| 04 关键确认交互 | `preview-action-asset-04-interactions.png` | 移入已有归属宏的确认（从模块 A 移到模块 B、保存后生效）与放弃未保存更改的确认，默认安全项均明确 |
+| 05 导入向导 · ① 选择数据包 | `preview-action-asset-05-choose.png` | 拖拽/点击选包、包内文件结构、随包恢复与保留本机配置的边界、脱敏确认 |
+| 06 导入向导 · ② 校验阻断 | `preview-action-asset-06-validate.png` | 阻断错误（含脚本错误定位与代码行）与警告分层；有阻断项时下一步禁用，当前版本不写入 |
+| 07 导入向导 · ③ 差异预览与按包还原 | `preview-action-asset-07-diff.png` | 默认「按包完全还原」、次要「合并更新」；四类资产变更概览、宏脚本 diff、将被移除的 12 项本地内容及警示确认、自动快照说明 |
+| 08 导入完成 · 版本历史与回滚 | `preview-action-asset-08-success.png` | 成功摘要与快捷入口、当前生效版本快照、版本历史、恢复版本与撤销本次导入 |
+| 09 紧凑视口 1100×690 | `preview-action-asset-09-compact.png` | 顶栏、页签、筛选与 2×2 宏卡片在 1100×690 下重排；操作目标保持 ≥24px |
+| 10 边界状态 | `preview-action-asset-10-edge-states.png` | 运行中禁用导入并提示先停止模拟；目录为空时给出导入/样例入口与包结构说明 |
 
 ### 可点击原型交互
 
 OpenPencil 0.19.0 当前没有画板间的原型连线能力：MCP / 节点模型不提供 `reactions`、`prototypeStartNodeID` 或画板跳转预览，预览模式只支持组件内交互（如页签、弹窗、开关）。因此可点击原型做成了独立的单文件 HTML，由同一套已导出的画板 PNG 与 OpenPencil 节点的真实控件坐标生成 **115 个可点击热区**，离线双击即可体验；`.fig` 仍是可编辑设计源稿，没有伪造无法点击的连接线。
 
-- 原型截图：[显示热区模式](./preview-action-asset-prototype-hotspots.png) · [全部画板与流程入口](./preview-action-asset-prototype-picker.png) · [宏脚本抽屉](./preview-action-asset-prototype-drawer.png)
+- 原型截图（仅本地）：`preview-action-asset-prototype-hotspots.png`（显示热区模式）· `preview-action-asset-prototype-picker.png`（全部画板与流程入口）· `preview-action-asset-prototype-drawer.png`（宏脚本抽屉）
 - 主流程：`01 宏目录 → 05 选择数据包 → 07 差异预览 → 08 导入完成`。可继续点「查看宏目录 / 查看功能模块 / 查看变更记录」，或确认「撤销本次导入」和恢复历史版本。
 - 分支流程：全部画板入口提供「校验失败分支 · 06」「模块确认 · 04」「边界状态 · 10」「紧凑视口 · 09」快捷入口。
 - 其他可点击行为：页签与顶部导航、六张宏卡片打开「宏脚本抽屉」（读真实脱敏示例脚本）、模块取消/移出/移入确认、校验阻断时下一步禁用提示、导入完成后的撤销/恢复确认弹层、空状态入口。
