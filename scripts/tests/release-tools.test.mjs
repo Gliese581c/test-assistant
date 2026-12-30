@@ -58,14 +58,14 @@ test('release version gate checks every manifest and tag', (t) => {
   assert.throws(() => parseReleaseTag('v0.2.0-rc.1'));
 });
 
-test('current repository versions, changelog and CLI outputs agree on v0.4.0', (t) => {
-  const result = checkReleaseVersions(REPO, { tag: 'v0.4.0' });
+test('current repository versions, changelog and CLI outputs agree on v0.5.0', (t) => {
+  const result = checkReleaseVersions(REPO, { tag: 'v0.5.0' });
   assert.deepEqual(result.errors, []);
-  assert.equal(result.version, '0.4.0');
+  assert.equal(result.version, '0.5.0');
   const output = join(tempDir(t), 'github-output.txt');
-  const run = spawnSync(process.execPath, [join(REPO, 'scripts/release-version.mjs'), '--root', REPO, '--tag', 'v0.4.0', '--github-output'], { env: { ...process.env, GITHUB_OUTPUT: output }, encoding: 'utf8' });
+  const run = spawnSync(process.execPath, [join(REPO, 'scripts/release-version.mjs'), '--root', REPO, '--tag', 'v0.5.0', '--github-output'], { env: { ...process.env, GITHUB_OUTPUT: output }, encoding: 'utf8' });
   assert.equal(run.status, 0, run.stderr);
-  assert.equal(readFileSync(output, 'utf8'), 'version=0.4.0\nversion4=0.4.0.0\ntag=v0.4.0\n');
+  assert.equal(readFileSync(output, 'utf8'), 'version=0.5.0\nversion4=0.5.0.0\ntag=v0.5.0\n');
   const bad = spawnSync(process.execPath, [join(REPO, 'scripts/release-version.mjs'), '--root', REPO, '--tag', '0.2.0'], { encoding: 'utf8' });
   assert.notEqual(bad.status, 0);
 });

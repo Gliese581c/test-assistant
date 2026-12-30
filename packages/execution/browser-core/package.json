@@ -1,6 +1,6 @@
 {
   "name": "@test-assistant/execution-browser-core",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "type": "module",
   "description": "Trimmed browser-use kernel embedded in test-assistant: launcher, CDP session, screenshot, AX snapshot and domain guard.",

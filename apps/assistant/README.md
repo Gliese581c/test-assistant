@@ -19,7 +19,7 @@
 | `simulation.py` | 一次性轨迹模拟：启动时随机画像、G0/P0/P1+P2 只读宏与 166 写入宏目录、模块校验/随机计划/策略暂停、快照报告与一次性审计 |
 | `simulation_modules.py` | 功能模块（模块 A/B/C/D）与161只读宏映射（6个待复核按建议归类）、校准集与计数 helper |
 | `action_assets.py` / `action_asset_runtime.py` / `script_guard.py` | 动作资产版本化导入/校验/差异/回滚、模块维护、活动运行时与脚本安全 |
-| `resident.py` | 常驻活跃：按功能模块共享归属、持久在线、0–60s首轮错峰、29–31min独立随机、模块活动并发N、冷登录闸门/重试、异常隔离与短重入恢复、在线槽自动匹配/恢复、快照/审计 |
+| `resident.py` | 常驻活跃：功能模块共享归属、在线待命、30±6min 批次轮转（各模块每批取 N 个账号、轮完自动完成）、冷登录闸门/重试、异常隔离/恢复、快照/审计 |
 | `store.py` | SQLite WAL：`runs`/`step_logs`/`browser_actions`、`atomic_actions`、版本化 `standard_action_sets`/`standard_actions`、`action_asset_versions`/活动指针、`sim_*`、常驻表；不物理删除旧标准、旧资产版本或运行动作 |
 | `worker_client.py` / `server.py` | stdio JSON-RPC 与通知；本机 API（账号/会话/运行/动作库/轨迹模拟/常驻活跃/报告导出/并发/模型）与静态页 |
 
@@ -27,7 +27,7 @@
 
 目标/批量/原子运行沿用原实现：Worker `browser.*` 通知按 `sessionId → run/step/user` 归属写 `browser_actions`；只有 `exportable=true`（`llm_planner`）且成功的非填写类动作带合法 `atom` 时按载荷 SHA-256 指纹进入 `atomic_actions`。`POST /api/sessions` 同步登录已有账号，失败关闭并脱敏；`POST /api/runs/atomic` 每账号无放回抽样并 `action.run` 重放，失败继续汇总。
 
-**轨迹模拟与常驻**：模块模式下 `SimulationService.start`/`ResidentService.start` 按功能模块校验 `modules`（账号可跨模块、去重账号与并发N合计各≤64、每模块N≤指定人数）；日常每账号单会话合并所属模块宏计划并逐步按模块N限流，按每模块N名额公平调度（合计还受全局槽限制），写入卡仍走旧 `macroIds`/166隔离写入宏与 `confirmWrites`。常驻所有指定账号在线，每账号独立29–31分钟随机所属模块宏且连续不重复，模块N只限同时执行；冷登录闸门≤2、瞬态重试1次，认证/挑战失败或耗尽只暂停账号需处理，恢复短重入；启动自动匹配在线槽并停止恢复，与一次性互斥。日常/常驻瞬时失败、暂停/停止与旧无modules payload兼容路径保留；写入不自动重试/LLM 自愈；详见 `docs/module-concurrency.md`。
+**轨迹模拟与常驻**：模块模式下 `SimulationService.start`/`ResidentService.start` 按功能模块校验 `modules`（账号可跨模块、去重账号与并发N合计各≤64、每模块N≤指定人数）；日常每账号单会话合并所属模块宏计划并逐步按模块N限流，按每模块N名额公平调度（合计还受全局槽限制），写入卡仍走旧 `macroIds`/166隔离写入宏与 `confirmWrites`。常驻去重账号在线待命分批：每批各模块各取 N 个账号、间隔 30±6 分钟；同批多模块依次执行已校准宏、连续不重复，模块N只限同时执行；轮完账号池自动完成并关会话；冷登录≤2、瞬态重试1次，认证/挑战耗尽只暂停账号，恢复回批次轮转；启动自动匹配在线槽、结束恢复；与一次性互斥日常/常驻瞬时失败、暂停/停止与旧无modules payload兼容路径保留；写入不自动重试/LLM 自愈；详见 `docs/module-concurrency.md`。
 
 ## 标准动作库边界
 

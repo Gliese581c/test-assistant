@@ -23,14 +23,14 @@ pnpm check        # 以上全部
 | LLM 只读静态校验/无步数预算、设置 API Key 不回显/探针、Excel 上传与批量 API、账号/并发/可执行动作/随机轨迹控制 API | `test_planner.py`、`test_llm_settings_api.py`、`test_batch_and_import_api.py`、`test_atomic_actions_api.py` |
 | 标准库 loader 拒绝坏 JSON/schema/重复 ID/性质或汇总不一致/错误占比；软退役保留旧版本、不删 atomic 池；搜索/转义/筛选/分页/facets 与同步失败回退 | `test_atomic_actions_api.py` |
 | 动作资产导入/回滚/模块与 `/actions` UI | `test_action_assets_api.py`、`action-assets-ui.test.mjs` |
-| 轨迹模拟与常驻（FakeWorker API）：无画像文件、启动时随机画像/全量确认/宏子集/指定账号/步骤日志；暂停继续停止/验证码跳过；策略/预设/重试/熔断；快照/列表/导出；写入需 `confirmWrites`；常驻池 1–64、沿用日常样本、宏≥2、并发槽暂提/恢复、暂停保留会话/停止关闭、账号挑战隔离与恢复、常驻审计；`/console*` 308 → `/`，`/actions`、`/audit` 提供 SPA；功能模块/29–31min/并发公平/登录闸门/样本恢复 | `test_simulation_api.py`、`test_modules.py`、`test_resident.py` |
+| 轨迹模拟与常驻（FakeWorker API）：无画像文件、启动时随机画像/全量确认/宏子集/指定账号/步骤日志；暂停继续停止/验证码跳过；策略/预设/重试/熔断；快照/列表/导出；写入需 `confirmWrites`；常驻池 1–64、沿用日常样本、宏≥2、并发槽暂提/恢复、暂停保留会话/停止关闭、账号挑战隔离与恢复、常驻审计；`/console*` 308 → `/`，`/actions`、`/audit` 提供 SPA；批次30±6min/每模块N/自动完成/登录/样本 | `test_simulation_api.py`、`test_modules.py`、`test_resident.py` |
 | 配置/工作区/文档/Note 门禁 | `test_config.py`、`gates.test.mjs` |
 
 ## 回归边界
 
 - 旧控制台 `/console`、`?mode=actions`、`/console.html` 均 308 → `/`，旧前端资源已删除；目标探索隐藏但 `/api/runs` 等 API/数据保留。根 `/` 是工作台，`/actions` 动作资产中心，`/audit` 运行审计。
 - 标准动作与可执行动作分表/API 与历史数据保留；动作资产中心展示活动版本（内置版本为 161 只读宏含 P2），旧界面不提供标准/可执行单跑入口。`ACT-xxxx` 不能提交 `/api/runs/atomic`；同步不物理删除旧标准或 `atomic_actions`。真实标准源与真实账号不在自动测试中被修改。
-- 模拟启用 G0 5+P0 15+P1 30+P2 111 只读宏；工作台三卡：日常只读活跃（一次性，按模块配置人数/宏/并发，P2可开关）、常驻活跃（仅G0/P0/P1 50宏，池1–64，沿用样本/自定义，29–31min轮播，模块N限同时执行且全部在线，互斥异常隔离）、隔离写入实验（仅本机 `/write-lab` 合成对象，166宏5类，需自行选择宏与账号，需确认）。P2 未逐条核对 controller/method；模拟步骤 `exportable=false` 不写 atomic 池；不执行真实写/删/导出/下发。
+- 模拟启用 G0 5+P0 15+P1 30+P2 111 宏；工作台三卡：日常只读活跃（一次性，按模块配置人数/宏/并发，P2可开关）、常驻活跃（G0/P0/P1 50宏，池1–64，沿用样本/自定义，每模块每批取 N 个、间隔30±6min、轮完即完成，在线待命，N限并发）、隔离写入实验（仅本机 `/write-lab` 合成对象，166宏5类，需自行选择宏与账号，需确认）。P2 未逐条核对 controller/method；模拟步骤 `exportable=false` 不写 atomic 池；不执行真实写/删/导出/下发。
 
 ## 手工验收清单
 
@@ -45,4 +45,4 @@ pnpm check        # 以上全部
 9. 未保存拦截：新 SPA 高级设置修改种子/配额/策略后点品牌、顶部导航或 返回工作台 均弹出“放弃未应用的更改？”；继续编辑保留输入；放弃并离开回滚到已应用基线并返回/跳转；Esc 关闭弹层。
 10. 动作库/运行审计与三卡设计已落地（设计稿与预览已在此公开快照中排除）；真实验证见 [designs/README.md](../designs/README.md)。
 12. 并发槽：工作台侧栏点击“并发槽 · 调整”可设 1–64；保存后写入 runtime.local.json、实时同步 Worker 池，并影响下一次模拟的 `config.concurrencyLimit`；常驻运行中显示“常驻匹配”且暂不可改，停止后恢复配置值；模块模式在线槽自动匹配账号总数（≤64）。
-11. 常驻与写入（Chrome + FakeWorker 隔离预览）：日常指定 2 人完成→工作台样本卡→沿用同批开启常驻→专用面板→暂停/继续→需处理账号确认恢复弹层→停止并恢复并发槽；写入琥珀卡→确认弹层默认取消/Esc 取消→确认后以 `confirmWrites` 完成（166 宏 5 类 61/23/23/16/43）；/audit 类型筛选与常驻时间线正常；无控制台错误。
+11. 常驻与写入（Chrome + FakeWorker 隔离预览）：日常指定 2 人完成→工作台样本卡→沿用同批开启常驻→专用面板→暂停/继续/自动完成后恢复并发槽→需处理账号确认恢复弹层；写入琥珀卡→确认弹层默认取消/Esc 取消→确认后以 `confirmWrites` 完成（166 宏 5 类 61/23/23/16/43）；/audit 类型筛选与常驻时间线正常；无控制台错误。

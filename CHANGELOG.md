@@ -2,6 +2,22 @@
 
 本项目采用语义化版本（SemVer），每个可发布快照以 annotated git tag `vX.Y.Z` 标记。发布时 tag 去掉 `v` 必须与根目录 `package.json`、`desktop/package.json`、`desktop/package-lock.json`、`apps/assistant/pyproject.toml`、`test_assistant.__version__`、`packages/execution/*/package.json` 与 `BROWSER_CORE_VERSION` 完全一致；安装器版本、外层引导器名称与发布资产名由构建脚本按该版本动态生成，不再在 NSIS 或 wrapper 中硬编码。`pnpm version:check` / `scripts/release-version.mjs --tag vX.Y.Z` 执行门禁；已发布 tag 不移动、不重写，变更追加到本文件顶部。
 
+## [v0.5.0] - 2026-12-30
+
+### 新增功能
+
+- 常驻活跃改为按批次执行：每批按各功能模块的并发数各取对应数量的账号，批次开始间隔约 30±6 分钟；未被本批选中的账号保持在线待命。
+- 常驻账号池轮完一整遍后任务自动结束，并关闭浏览器会话、恢复原在线槽位。
+
+### 体验优化
+
+- 多个模块共享同一账号时，该账号可在同一批次内依次执行各模块的只读动作，同时保持同一账号连续两次不重复同一动作。
+- 常驻的配置说明与运行面板已改为批次节奏说明，包括批次账号数、下一批倒计时与自动结束提示。
+
+### 问题修复
+
+- 仅登录失败、尚未参与任何批次的账号不再被算作已轮过，任务会保持运行等待处理；已参与批次的账号计入轮转进度，恢复账号后重新登录并回到批次轮转。
+
 ## [v0.4.0] - 2026-12-29
 
 ### 新增功能

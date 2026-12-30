@@ -521,9 +521,9 @@ test("real catalog without resident-active scenario still enables resident card,
   assert.match(startBtn, /▶ 开始常驻活跃/);
   assert.equal(rc.cardReady("daily"), true);
   assert.equal(rc.cardReady("write"), true);
-  assert.equal(rc.auditIntensityLabel({ taskType: "resident" }), "约 30 分钟（29–31 分钟）");
+  assert.equal(rc.auditIntensityLabel({ taskType: "resident" }), "约 30 分钟（30±6 分钟）");
   const merged = rc.auditMergeTasks([], [{ id: "res-a", status: "running", createdAt: "2026-12-24T02:00:00Z" }]);
-  assert.equal(merged[0].intensityLabel, "约 30 分钟（29–31 分钟）");
+  assert.equal(merged[0].intensityLabel, "约 30 分钟（30±6 分钟）");
   // daily and write still depend on their own simulation scenarios
   state.catalog.scenarios.find((s) => s.id === "daily-readonly").ready = false;
   assert.equal(rc.cardReady("daily"), false);
@@ -591,7 +591,7 @@ test("resident daily-sample locks sample modules and sends account-source payloa
   assert.match(html, /自动匹配/);
   assert.match(html, /全局在线槽 ≥32/);
   assert.match(html, /原设置 15，停止常驻后恢复/);
-  assert.match(html, /29–31 分钟/);
+  assert.match(html, /30±6 分钟/);
   assert.match(html, /共 50 个/);
   assert.equal(/data-action="cfg-open-module-accounts"/.test(html), false);
   assert.match(html, /<span>账号人数<\/span>/);
@@ -654,10 +654,10 @@ test("resident daily-sample locks sample modules and sends account-source payloa
   assert.ok(Array.isArray(toasts));
 });
 
-test("workbench cards, control strip and action bar show module summaries and 29–31 minute copy", () => {
+test("workbench cards, control strip and action bar show module summaries and batch cadence copy", () => {
   const { rc, state, window: win } = createHarness();
   let html = win.renderWorkbench();
-  for (const text of ["日常只读活跃", "常驻活跃", "隔离写入实验", "4 个模块 · 161 个只读宏", "32 人 · 并发合计 9", "4 个模块 · 50 个已校准", "自定义分配 · 15 人", "29–31 分钟", "账号人数", "模块并发合计", "9 / 64"]) assert.ok(html.includes(text), text);
+  for (const text of ["日常只读活跃", "常驻活跃", "隔离写入实验", "4 个模块 · 161 个只读宏", "32 人 · 并发合计 9", "4 个模块 · 50 个已校准", "自定义分配 · 15 人", "30±6 分钟", "账号人数", "模块并发合计", "9 / 64"]) assert.ok(html.includes(text), text);
   for (const name of ["模块 A", "模块 B", "模块 C", "模块 D"]) assert.equal(html.includes(name), false, "overview cards no longer list modules; " + name + " stays in drawers/running panel");
   assert.match(html, /data-action="rc-open-config" data-value="daily"/);
   assert.match(html, /data-action="rc-open-config" data-value="resident"/);
@@ -672,8 +672,9 @@ test("workbench cards, control strip and action bar show module summaries and 29
   assert.equal(state.scenarioId, "daily-readonly");
   assert.equal(state.userCount, 15);
   html = win.renderWorkbench();
-  assert.match(html, /每账号 29–31 分钟随机 1 个只读宏/);
-  assert.match(html, /每 29–31 分钟在所属模块内随机做 1 个只读宏/);
+  assert.match(html, /每批间隔 30±6 分钟随机轮转/);
+  assert.match(html, /每批开始间隔 30±6 分钟，各模块每次各取 N 个账号执行 1 个所属模块只读宏/);
+  assert.match(html, /账号池轮完一遍自动结束/);
   assert.match(html, /在线槽自动匹配/);
   assert.match(html, /开始常驻活跃/);
   assert.match(html, /全局在线槽自动匹配为 ≥ 15 且 ≤64（当前 15，停止后恢复）/);
@@ -722,7 +723,7 @@ test("resident running panel shows module concurrency summary, module column, co
   };
   state.view = "resident"; state.resident = snap; state.page = "workbench";
   let html = rc.renderResidentRunning();
-  for (const text of ["常驻活跃运行中。", "模块并发合计", "在线账号", "全局在线槽", "累计活动", "模块并发摘要", "模块 A", "模块 B", "模块 C", "模块 D", "在线 2 / 2", "在线 1 / 2", "执行中", "1 / 2", "名额余 1", "名额空闲 1", "恢复账号", "06 分 12 秒后", "每个账号独立随机 29–31 分钟", "已运行", "均值 30 分钟"]) assert.ok(html.includes(text), text);
+  for (const text of ["常驻活跃运行中。", "模块并发合计", "在线账号", "全局在线槽", "累计活动", "模块并发摘要", "模块 A", "模块 B", "模块 C", "模块 D", "在线 2 / 2", "在线 1 / 2", "执行中", "1 / 2", "名额余 1", "名额空闲 1", "恢复账号", "06 分 12 秒后", "每批按各模块并发 N 各取 N 个账号", "已运行", "账号池轮完一整遍后自动结束", "下一批倒计时"]) assert.ok(html.includes(text), text);
   assert.match(html, /7<\/strong><span>\/ 64<\/span>/);
   assert.match(html, /4<\/strong><span>\/ 6 人<\/span>/);
   assert.match(html, /原设置 15 · 停止常驻后恢复/);
@@ -734,7 +735,7 @@ test("resident running panel shows module concurrency summary, module column, co
   assert.match(html, /今天 10:00<\/span>|今天 10:00 /);
   assert.match(html, /<span>模块<\/span>/);
   assert.match(html, /模块 A<\/span><\/div><div class="resident-status-cell">/);
-  assert.match(html, /其他|其余 4 个继续轮播|其余 4 个继续/);
+  assert.match(html, /其他|其余 4 个按批次轮转|其余 4 个继续/);
   assert.match(html, /data-action="rc-resident-pause"/);
   assert.match(html, /data-action="rc-resident-stop"/);
 
@@ -766,7 +767,9 @@ test("resident running panel shows module concurrency summary, module column, co
   assert.match(confirm, /模块并发/);
   assert.match(confirm, /并发合计 9 \/ 64（仅限制同时执行宏的账号）/);
   assert.match(confirm, /自动匹配为 ≥32 且 ≤64（本次 32）/);
-  assert.match(confirm, /29–31 分钟/);
+  assert.match(confirm, /30±6 分钟/);
+  assert.match(confirm, /24–36 分钟/);
+  assert.match(confirm, /账号池轮完一整遍后自动结束/);
   assert.match(confirm, /0–60 秒/);
   assert.match(confirm, /data-action="rc-cancel-resident-confirm" data-autofocus/);
   assert.match(confirm, /确认开始常驻活跃/);
@@ -774,8 +777,8 @@ test("resident running panel shows module concurrency summary, module column, co
   const resume = rc.renderResidentResumeConfirm();
   assert.match(resume, /恢复账号「成员03」？/);
   assert.match(resume, /模块 C（模块归属不变）/);
-  assert.match(resume, /0–60 秒内错峰/);
-  assert.match(resume, /29–31 分钟/);
+  assert.match(resume, /重新登录后保持在线，回到原所属模块的批次轮转/);
+  assert.match(resume, /已轮过的账号不影响任务结束进度/);
   assert.match(resume, /data-action="rc-cancel-resume-account" data-autofocus/);
 });
 
@@ -783,7 +786,7 @@ test("resident custom drawer shares accounts across modules, expands picker and 
   const { rc, state, toasts } = createHarness();
   await rc.openCardConfigDrawer("resident");
   let html = rc.renderCardConfigDrawer();
-  for (const text of ["配置常驻模块", "沿用日常样本", "自定义分配", "自定义分配账号 · 15 人", "同一账号可跨模块", "按模块配置并发与宏", "账号池 15 / 64 人", "在线账号与全局槽", "自动匹配", "全局在线槽 ≥15", "原设置 15，停止常驻后恢复", "29–31 分钟"]) assert.ok(html.includes(text), text);
+  for (const text of ["配置常驻模块", "沿用日常样本", "自定义分配", "自定义分配账号 · 15 人", "同一账号可跨模块", "按模块配置并发与宏", "账号池 15 / 64 人", "在线账号与全局槽", "自动匹配", "全局在线槽 ≥15", "原设置 15，停止常驻后恢复", "30±6 分钟"]) assert.ok(html.includes(text), text);
   assert.match(html, /data-action="cfg-open-module-accounts" data-value="module_a"/);
   assert.match(html, /<span>账号人数<\/span>/);
   assert.match(html, /data-module-account-count="module_a"/);
