@@ -38,6 +38,7 @@ export interface SessionView {
   url?: string;
   userId?: string;
   role?: string;
+  parked?: boolean;
 }
 
 export interface PoolView {
@@ -77,6 +78,10 @@ interface WorkerResource extends AsyncClosable {
   repl: CellRepl;
   artifactDir: string;
   runAtomic: (payload: unknown) => Promise<AtomicRunResult>;
+  /** Release the page renderer and REPL process while keeping the logged-in BrowserContext. */
+  park: () => Promise<void>;
+  /** Recreate the page target in the kept BrowserContext when the next command arrives. */
+  unpark: () => Promise<void>;
   userId?: string;
   role?: string;
   dwell?: DwellView;
@@ -194,6 +199,7 @@ export class WorkerService {
         if (url !== undefined) view.url = url;
         if (record?.userId !== undefined) view.userId = record.userId;
         if (record?.role !== undefined) view.role = record.role;
+        if (record?.resource.browser.parked === true) view.parked = true;
         return view;
       }),
     };
@@ -256,6 +262,7 @@ export class WorkerService {
       throw new RpcError('INVALID_PARAMS', 'reset must be a boolean');
     }
     const record = this.requireSession(sessionId);
+    await record.resource.unpark();
     return await record.resource.repl.execute(code, rawReset === true ? { reset: true } : {});
   }
 
@@ -263,7 +270,16 @@ export class WorkerService {
   async runAtomicAction(params: Record<string, unknown>): Promise<AtomicRunResult> {
     const sessionId = readSessionId(params);
     const record = this.requireSession(sessionId);
+    await record.resource.unpark();
     return await record.resource.runAtomic(params['action']);
+  }
+
+  /** Release the idle page renderer and REPL process while keeping the session's logged-in BrowserContext. */
+  async parkSession(params: Record<string, unknown>): Promise<{ parked: true }> {
+    const sessionId = readSessionId(params);
+    const record = this.requireSession(sessionId);
+    await record.resource.park();
+    return { parked: true };
   }
 
   /** Cancel the running or next awaited cell of a session. */
@@ -344,6 +360,8 @@ export class WorkerService {
         return await this.evalInSession(params);
       case 'repl.cancel':
         return this.cancelInSession(params);
+      case 'session.park':
+        return await this.parkSession(params);
       case 'session.close':
         return await this.closeSession(params);
       case 'shutdown':
@@ -479,11 +497,27 @@ export class WorkerService {
         return { ok: true };
       };
       const repl = new CellRepl({ bindings: browserBindings(tracked), timeoutMs: 120000 });
+      let resumeUrl = '';
+      const park = async (): Promise<void> => {
+        if (browser.parked) return;
+        try {
+          const current = await browser.evaluate<unknown>('location.href');
+          if (typeof current === 'string' && current !== '' && current !== 'about:blank') resumeUrl = current;
+        } catch { /* keep the last known URL */ }
+        repl.park();
+        await browser.park();
+      };
+      const unpark = async (): Promise<void> => {
+        if (!browser.parked) return;
+        await browser.resume(resumeUrl === '' ? undefined : resumeUrl);
+      };
       const resource: WorkerResource = {
         browser,
         repl,
         artifactDir,
         runAtomic,
+        park,
+        unpark,
         ...(context.userId === undefined ? {} : { userId: context.userId }),
         ...(context.role === undefined ? {} : { role: context.role }),
         ...(dwell === undefined ? {} : { dwell }),

@@ -86,11 +86,13 @@ export class TsBrowserSession {
   #ownsBrowser: boolean;
   #policy: DomainPolicy;
   #closeHook: (() => Promise<void>) | null;
+  #browserContextId: string | null;
+  #parked = false;
   #closed = false;
   #removeFetchListener: (() => void) | null = null;
   #interceptedSessions = new Set<string>();
 
-  private constructor(browser: LaunchedBrowser, connection: CdpConnection, sessionId: string, targetId: string, ownsBrowser: boolean, policy: DomainPolicy, closeHook: (() => Promise<void>) | null = null) {
+  private constructor(browser: LaunchedBrowser, connection: CdpConnection, sessionId: string, targetId: string, ownsBrowser: boolean, policy: DomainPolicy, closeHook: (() => Promise<void>) | null = null, browserContextId: string | null = null) {
     this.#browser = browser;
     this.#connection = connection;
     this.#sessionId = sessionId;
@@ -98,6 +100,7 @@ export class TsBrowserSession {
     this.#ownsBrowser = ownsBrowser;
     this.#policy = policy;
     this.#closeHook = closeHook;
+    this.#browserContextId = browserContextId;
   }
 
   static async open(options: SessionOptions = {}): Promise<TsBrowserSession> {
@@ -140,7 +143,7 @@ export class TsBrowserSession {
   }
 
   /** @internal Attach to a page target already created inside a SharedBrowser context. */
-  static async _fromSharedTarget(browser: LaunchedBrowser, connection: CdpConnection, targetId: string, policy: DomainPolicy, closeHook: () => Promise<void>): Promise<TsBrowserSession> {
+  static async _fromSharedTarget(browser: LaunchedBrowser, connection: CdpConnection, targetId: string, policy: DomainPolicy, closeHook: () => Promise<void>, browserContextId: string | null = null): Promise<TsBrowserSession> {
     const attached = await connection.send<Record<string, unknown>>('Target.attachToTarget', { targetId, flatten: true });
     if (typeof attached.sessionId !== 'string' || attached.sessionId === '') throw new Error('Target.attachToTarget returned no sessionId');
     const sessionId = attached.sessionId;
@@ -148,7 +151,7 @@ export class TsBrowserSession {
       await connection.send('Page.enable', {}, sessionId);
       await connection.send('Runtime.enable', {}, sessionId);
       await connection.send('Page.bringToFront', {}, sessionId).catch(() => undefined);
-      const session = new TsBrowserSession(browser, connection, sessionId, targetId, false, policy, closeHook);
+      const session = new TsBrowserSession(browser, connection, sessionId, targetId, false, policy, closeHook, browserContextId);
       await session.#enablePolicy();
       return session;
     } catch (error) {
@@ -167,6 +170,52 @@ export class TsBrowserSession {
   get pageSessionId(): string { return this.#sessionId; }
   get connection(): CdpConnection { return this.#connection; }
   get ownsBrowser(): boolean { return this.#ownsBrowser; }
+
+  /** True while the page target is closed and only the isolated BrowserContext (cookies/localStorage) is kept. */
+  get parked(): boolean { return this.#parked; }
+
+  /** Release the page renderer while keeping this session's BrowserContext for a later resume(). */
+  async park(): Promise<void> {
+    if (this.#closed) throw new Error('Browser session is closed');
+    if (this.#parked) return;
+    if (this.#browserContextId === null) throw new Error('Only an isolated shared BrowserContext session can be parked');
+    await this.#stopPolicyInterception();
+    try { await this.#connection.send('Target.closeTarget', { targetId: this.#targetId }, undefined, 5000); } catch { /* target may already be closed */ }
+    try { await this.#connection.send('Target.detachFromTarget', { sessionId: this.#sessionId }, undefined, 2000); } catch { /* detach is best-effort */ }
+    this.#targetId = '';
+    this.#sessionId = '';
+    this.#parked = true;
+  }
+
+  /** Recreate a page target in the kept BrowserContext, restore domain policy interception and reload `url` when given. */
+  async resume(url?: string): Promise<void> {
+    if (this.#closed) throw new Error('Browser session is closed');
+    if (!this.#parked) return;
+    if (this.#browserContextId === null) throw new Error('Browser session has no kept BrowserContext to resume');
+    const created = await this.#connection.send<Record<string, unknown>>('Target.createTarget', { url: 'about:blank', browserContextId: this.#browserContextId });
+    if (typeof created.targetId !== 'string' || created.targetId === '') throw new Error('Target.createTarget returned no targetId');
+    const targetId = created.targetId;
+    try {
+      const attached = await this.#connection.send<Record<string, unknown>>('Target.attachToTarget', { targetId, flatten: true });
+      if (typeof attached.sessionId !== 'string' || attached.sessionId === '') throw new Error('Target.attachToTarget returned no sessionId');
+      this.#targetId = targetId;
+      this.#sessionId = attached.sessionId;
+      await this.#connection.send('Page.enable', {}, this.#sessionId);
+      await this.#connection.send('Runtime.enable', {}, this.#sessionId);
+      await this.#connection.send('Page.bringToFront', {}, this.#sessionId).catch(() => undefined);
+      await this.#enablePolicy();
+      this.#parked = false;
+    } catch (error) {
+      try { await this.#connection.send('Target.closeTarget', { targetId }, undefined, 2000); } catch { /* closing the fresh target is best-effort */ }
+      this.#targetId = '';
+      this.#sessionId = '';
+      await this.#stopPolicyInterception();
+      throw error;
+    }
+    if (typeof url === 'string' && url !== '' && url !== 'about:blank') {
+      try { await this.navigate(url, 30000); } catch { /* keep the blank page; the next navigation can still recover */ }
+    }
+  }
 
   /** Attach (flattened) to another page target and make it the current session. */
   async attachTarget(targetId: string): Promise<void> {
@@ -535,7 +584,7 @@ export class SharedBrowser {
           if (this.#contexts.size === 0) await this.close();
         }
       };
-      return await TsBrowserSession._fromSharedTarget(this.#browser, this.#connection, targetId, policy, closeHook);
+      return await TsBrowserSession._fromSharedTarget(this.#browser, this.#connection, targetId, policy, closeHook, browserContextId);
     } catch (error) {
       this.#contexts.delete(browserContextId);
       await this.#disposeContext(browserContextId);

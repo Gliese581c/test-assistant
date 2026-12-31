@@ -70,7 +70,7 @@
 
 ### wrapper 普通/更新模式
 
-- Bundle 约定：内层固定 `TestAssistant-Setup-inner.exe`，另注入 `expected-version.txt`（一行 `0.5.0`）。普通模式不读取 expected-version，`TEMP/TMP=_MEIPASS`，argv 原样传给 inner，返回码保持。
+- Bundle 约定：内层固定 `TestAssistant-Setup-inner.exe`，另注入 `expected-version.txt`（一行 `0.6.0`）。普通模式不读取 expected-version，`TEMP/TMP=_MEIPASS`，argv 原样传给 inner，返回码保持。
 - 识别并从不透传参数中剔除 `--wait-pid=<pid>`、`--status-file=<绝对路径/install-status.json>`、`--relaunch-temp=<绝对路径>`；其余如 `/S` 传 inner，更新模式缺少 `/S` 时自动补上。非法/重复/相对路径参数报错不安装。
 - 更新模式：先写 `waiting` status；用 Windows `ctypes` `OpenProcess(SYNCHRONIZE)+WaitForSingleObject` 等旧 PID，最多 90000ms（已退出视为成功）；超时/API错误写 `failed` status、MessageBox、返回非0，不运行 inner，不启动旧版重复实例。
 - 等待成功后写 `installing`，以 `TEMP/TMP=_MEIPASS` 运行 `[inner, ...剩余参数]`，`shell=False`；要求返回码0、HKCU `Software\Microsoft\Windows\CurrentVersion\Uninstall\UserOperationAssistant` 的 `DisplayVersion` 等于 expected、`InstallLocation\用户操作模拟台.exe` 存在。
@@ -80,7 +80,7 @@
 ## 打包/运行依赖
 
 - 运行时仅 Node 内置模块与 Electron `contextBridge/ipcRenderer/ipcMain`；无新增 npm 依赖、无 electron-updater。
-- 构建需把 `desktop/updater/**/*.cjs` 与 `desktop/preload-updater.cjs` 打进 app.asar `build.files`（构建 owner 已在 package 配置），并在 PyInstaller wrapper 中打包固定名 inner 与 `expected-version.txt`（构建脚本已注入）；版本来自 `desktop/package.json`（当前准备 `0.5.0`）。
+- 构建需把 `desktop/updater/**/*.cjs` 与 `desktop/preload-updater.cjs` 打进 app.asar `build.files`（构建 owner 已在 package 配置），并在 PyInstaller wrapper 中打包固定名 inner 与 `expected-version.txt`（构建脚本已注入）；版本来自 `desktop/package.json`（当前准备 `0.6.0`）。
 - 测试入口：`node --test scripts/tests/updater.test.mjs`（含通过 Python 运行的 `desktop/tests/test_installer_wrapper.py`）。CI 的 `test:ts` 需由根配置 owner 将新测试文件加入。
 
 ## 已知未验证/风险

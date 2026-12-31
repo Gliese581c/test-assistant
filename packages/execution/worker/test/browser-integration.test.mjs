@@ -205,6 +205,53 @@ test('real Chrome: action.run replays one atomic action, restores its page and r
   }
 });
 
+test('real Chrome: session.park releases page and REPL runtime, then eval and action.run auto-resume in the same context', { skip: chromeFound ? false : 'Chrome/Chromium not installed' }, async () => {
+  const artifactDir = mkdtempSync(join(tmpdir(), 'test-assistant-park-'));
+  const server = http.createServer((request, response) => {
+    response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    if (request.url === '/set') {
+      response.end('<!doctype html><title>Park Set</title><script>document.cookie="ta=1; path=/"; localStorage.setItem("ta","saved");</script>');
+    } else {
+      response.end('<!doctype html><title>Park Read</title><span>kept</span>');
+    }
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (address === null || typeof address === 'string') throw new Error('test server has no TCP port');
+  const origin = 'http://127.0.0.1:' + String(address.port);
+  const service = new WorkerService({ baseArtifactDir: artifactDir, headless: true });
+  try {
+    const opened = await service.openSession({ policy: { allowedDomains: [origin + '/*'] } });
+    const sessionId = opened.sessionId;
+    const set = await service.evalInSession({ sessionId, code: 'await browser.goto(' + JSON.stringify(origin + '/set') + '); globalThis.__replMarker = 1; await browser.title();' });
+    assert.equal(set.ok, true, set.error);
+    assert.equal(set.value, 'Park Set');
+    assert.deepEqual(await service.handle('session.park', { sessionId }), { parked: true });
+    const parkedStatus = service.poolStatus();
+    assert.equal(parkedStatus.sessions.find((session) => session.sessionId === sessionId)?.parked, true);
+    const resumed = await service.evalInSession({
+      sessionId,
+      code: '({ title: await browser.title(), cookie: await browser.evaluate(\'document.cookie\'), local: await browser.evaluate(\'localStorage.getItem("ta")\'), marker: typeof globalThis.__replMarker })',
+    });
+    assert.equal(resumed.ok, true, resumed.error);
+    assert.equal(resumed.value.title, 'Park Set');
+    assert.equal(resumed.value.cookie, 'ta=1');
+    assert.equal(resumed.value.local, 'saved');
+    assert.equal(resumed.value.marker, 'undefined');
+    assert.equal(service.poolStatus().sessions.find((session) => session.sessionId === sessionId)?.parked, undefined);
+    await service.handle('session.park', { sessionId });
+    assert.deepEqual(await service.runAtomicAction({ sessionId, action: { type: 'title' } }), { ok: true });
+    await service.handle('session.park', { sessionId });
+    assert.deepEqual(await service.handle('session.close', { sessionId }), { closed: true });
+    assert.equal(service.poolStatus().active, 0);
+  } finally {
+    await service.shutdown();
+    server.closeAllConnections?.();
+    server.close();
+    rmSync(artifactDir, { recursive: true, force: true });
+  }
+});
+
 test('real Chrome: clickText finds dropdown-style triggers by visible text', { skip: chromeFound ? false : 'Chrome/Chromium not installed' }, async () => {
   const artifactDir = mkdtempSync(join(tmpdir(), 'test-assistant-clicktext-'));
   const html = '<!doctype html><title>Dropdown</title><div style="position:relative;display:inline-block"><a class="ant-dropdown-link ant-dropdown-trigger" href="#" style="display:inline-block;width:100px;height:36px;line-height:36px;text-align:center" onclick="event.preventDefault();document.getElementById(\'out\').textContent=\'opened\'">所有</a><span style="position:absolute;left:40px;top:0;width:30px;height:36px">···</span></div><div id="out">closed</div>';

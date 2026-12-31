@@ -6,7 +6,7 @@
 
 - `src/browser/launcher.ts`：Chrome/Chromium 探测，headless 优先 `chrome-headless-shell`（`TEST_ASSISTANT_CHROME_PATH` 可覆盖），隔离临时 profile、启动与清理。
 - `src/cdp/connection.ts`：零依赖 CDP WebSocket 客户端，带超时与事件订阅。
-- `src/browser/session.ts`：`TsBrowserSession` 单会话导航/求值/PNG 截图；`SharedBrowser` 在一个 Chrome 进程内用 `Target.createBrowserContext` / `createTarget` 为每个会话提供独立 BrowserContext 与页面，关闭时销毁；`navigate` 与 CDP Fetch 请求阶段按域策略拦截并失败关闭；覆盖子资源、fetch/XHR、导航与重定向，不覆盖 WebSocket/popup。
+- `src/browser/session.ts`：`TsBrowserSession` 单会话导航/求值/PNG 截图；`SharedBrowser` 在一个 Chrome 进程内用 `Target.createBrowserContext` / `createTarget` 为每个会话提供独立 BrowserContext 与页面，关闭时销毁；`navigate` 与 CDP Fetch 请求阶段按域策略拦截并失败关闭；覆盖子资源、fetch/XHR、导航与重定向，不覆盖 WebSocket/popup。`session.park()` 关闭页面 target 但保留 BrowserContext（cookie/localStorage 等）并停止策略拦截，`session.resume(url?)` 在同一 context 新建页面、恢复策略拦截并可选重新加载 `url`；用于空闲会话释放 renderer 内存。
 - `src/observe/ax.ts`：读取并压缩 Accessibility 树（role/name/ignored/properties）。
 - `src/policy/domain.ts`：允许/禁止域匹配（`*.domain`，端口不参与）与 URL 判定。
 

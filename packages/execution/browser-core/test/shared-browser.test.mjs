@@ -202,6 +202,49 @@ test('SharedBrowser isolates BrowserContexts and closes the browser after the la
   }
 });
 
+test('SharedBrowser park closes the page target, keeps BrowserContext cookies/localStorage and resumes in the same context', { skip: chromeAvailable ? false : 'Chrome/Chromium not installed' }, async () => {
+  const server = http.createServer((request, response) => {
+    response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    if (request.url === '/set') {
+      response.end('<!doctype html><title>Park Set</title><script>document.cookie="ta=1; path=/"; localStorage.setItem("ta","saved"); sessionStorage.setItem("ta","tab");</script>');
+    } else {
+      response.end('<!doctype html><title>Park Read</title><h1>read</h1>');
+    }
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (address === null || typeof address === 'string') throw new Error('test server has no TCP port');
+  const base = 'http://127.0.0.1:' + String(address.port);
+  const host = await SharedBrowser.open({ headless: true, chromiumSandbox: 'auto' });
+  try {
+    const session = await host.newSession({ allowedDomains: ['http://127.0.0.1:*'] });
+    await session.navigate(base + '/set');
+    assert.equal(await session.evaluate('document.cookie'), 'ta=1');
+    assert.equal(await session.evaluate('localStorage.getItem("ta")'), 'saved');
+    assert.equal(session.parked, false);
+    await session.park();
+    await session.park();
+    assert.equal(session.parked, true);
+    assert.equal(host.contextCount, 1);
+    const targetsAfterPark = await session.connection.send('Target.getTargets');
+    assert.equal(targetsAfterPark.targetInfos.some((info) => info.type === 'page' && info.url === base + '/set'), false);
+    await session.resume(base + '/read');
+    assert.equal(session.parked, false);
+    assert.equal(await session.evaluate('document.title'), 'Park Read');
+    assert.equal(await session.evaluate('document.cookie'), 'ta=1');
+    assert.equal(await session.evaluate('localStorage.getItem("ta")'), 'saved');
+    assert.equal(await session.evaluate('sessionStorage.getItem("ta")'), null);
+    await assert.rejects(() => session.navigate('http://example.invalid/'), /domain not-allowed/);
+    await session.park();
+    await session.close();
+    assert.equal(host.contextCount, 0);
+    assert.equal(host.closed, true);
+  } finally {
+    await host.close().catch(() => {});
+    server.close();
+  }
+});
+
 test('policy session loads allowed resources and blocks unauthorized subresources, fetch and XHR', { skip: chromeAvailable ? false : 'Chrome/Chromium not installed' }, async () => {
   const fixture = await startPolicyFixture();
   let session = null;

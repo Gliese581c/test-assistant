@@ -2,6 +2,18 @@
 
 本项目采用语义化版本（SemVer），每个可发布快照以 annotated git tag `vX.Y.Z` 标记。发布时 tag 去掉 `v` 必须与根目录 `package.json`、`desktop/package.json`、`desktop/package-lock.json`、`apps/assistant/pyproject.toml`、`test_assistant.__version__`、`packages/execution/*/package.json` 与 `BROWSER_CORE_VERSION` 完全一致；安装器版本、外层引导器名称与发布资产名由构建脚本按该版本动态生成，不再在 NSIS 或 wrapper 中硬编码。`pnpm version:check` / `scripts/release-version.mjs --tag vX.Y.Z` 执行门禁；已发布 tag 不移动、不重写，变更追加到本文件顶部。
 
+## [v0.6.0] - 2026-12-31
+
+### 体验优化
+
+- 常驻活跃运行期间，空闲账号的页面会自动收起，只保留登录状态；需要执行任务时再自动恢复，明显减少浏览器进程数量和内存占用。
+- 空闲页面恢复后如发现登录已过期，会先自动重新登录一次；重新登录失败才进入需处理，不再直接中断该账号。
+- 收起与恢复由系统自动完成，批次节奏、账号在线状态与原有操作方式保持不变。
+
+### 其他变更
+
+- 停止或完成常驻任务时仍会关闭全部账号的浏览器会话，并恢复原来的并发槽设置。
+
 ## [v0.5.0] - 2026-12-30
 
 ### 新增功能

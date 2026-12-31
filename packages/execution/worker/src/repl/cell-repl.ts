@@ -319,6 +319,12 @@ export class CellRepl {
     }
   }
 
+  /** Release the isolated runtime process while keeping this REPL reusable; the next execute() starts a fresh runtime. */
+  park(): void {
+    if (this.closed) return;
+    this.killChild('REPL runtime parked');
+  }
+
   async close(): Promise<void> {
     if (this.closed) return;
     this.cancel('REPL closed');

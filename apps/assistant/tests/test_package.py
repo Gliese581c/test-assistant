@@ -4,4 +4,4 @@ from test_assistant import __version__
 
 
 def test_package_is_importable_with_manifest_version() -> None:
-    assert __version__ == "0.5.0"
+    assert __version__ == "0.6.0"

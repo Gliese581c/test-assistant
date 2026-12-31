@@ -41,6 +41,21 @@ test('CellRepl survives a throwing cell, resets bindings and reports state after
   }
 });
 
+test('CellRepl park releases the runtime but keeps the REPL reusable with a fresh context', async () => {
+  const repl = new CellRepl({ bindings: { helperValue: 7 } });
+  try {
+    const first = await repl.execute('globalThis.marker = 41; helperValue + marker');
+    assert.equal(first.ok, true);
+    assert.equal(first.value, 48);
+    repl.park();
+    const after = await repl.execute('({ marker: typeof globalThis.marker, helper: helperValue })');
+    assert.equal(after.ok, true, after.error);
+    assert.deepEqual(after.value, { marker: 'undefined', helper: 7 });
+  } finally {
+    await repl.close();
+  }
+});
+
 test('CellRepl captures async rejections printed on a separate Uncaught line', async () => {
   const repl = new CellRepl({ bindings: { failAsync: async () => { throw new Error('async capability boom'); } } });
   try {

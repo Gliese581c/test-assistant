@@ -24,6 +24,8 @@ class SimFakeWorker:
         self.max_sessions = int(self.env.get("TEST_ASSISTANT_MAX_BROWSERS", "2"))
         self.calls: list[tuple[str, dict]] = []
         self.sessions: dict[str, dict] = {}
+        self.parked_sessions: set[str] = set()
+        self.park_calls = 0
         self.next_session = 0
         self.lock = threading.Lock()
         self.repl_error = None
@@ -63,9 +65,15 @@ class SimFakeWorker:
                 sid = f"session-{self.next_session}"
                 self.sessions[sid] = {"sessionId": sid, "userId": params.get("userId"), "role": params.get("role"), "headless": True}
                 return self.sessions[sid]
+        if method == "session.park":
+            with self.lock:
+                self.park_calls += 1
+                self.parked_sessions.add(str(params["sessionId"]))
+            return {"parked": True}
         if method == "session.close":
             with self.lock:
                 self.sessions.pop(params["sessionId"], None)
+                self.parked_sessions.discard(str(params.get("sessionId")))
             return {"closed": True}
         if method == "repl.eval":
             code = str(params.get("code") or "")

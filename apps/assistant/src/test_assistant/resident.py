@@ -1322,10 +1322,7 @@ class ResidentService:
                     return
                 session_id = str(login_state["sessionId"])
                 with control.condition:
-                    control.unavailable_users.discard(user_id)
-                    control.ready_users.add(user_id)
                     next_batch = control.next_batch_start
-                    control.condition.notify_all()
                 try:
                     self.store.update_resident_account(
                         resident_id, user_id, status="active", error=None,
@@ -1334,6 +1331,16 @@ class ResidentService:
                     )
                 except Exception:
                     LOGGER.exception("failed to mark resident account %s active after login", user_id)
+                # Keep the logged-in BrowserContext session online but release its page renderer and REPL child while idle.
+                try:
+                    self.runner.park_session(user_id)
+                except Exception:
+                    LOGGER.exception("failed to park resident session %s after login", user_id)
+                with control.condition:
+                    control.unavailable_users.discard(user_id)
+                    control.ready_users.add(user_id)
+                    next_batch = control.next_batch_start
+                    control.condition.notify_all()
                 while not control.stop_event.is_set():
                     while not control.stop_event.is_set() and not control.run_event.is_set():
                         control.run_event.wait(0.2)
@@ -1347,6 +1354,7 @@ class ResidentService:
                     seq, tasks = assignment
                     aborted = False
                     failed_attention = False
+                    checked_online = False
                     for task in tasks:
                         while not control.stop_event.is_set() and not control.run_event.is_set():
                             control.run_event.wait(0.2)
@@ -1384,6 +1392,11 @@ class ResidentService:
                                 )
                             except Exception:
                                 LOGGER.exception("failed to mark resident account %s active after relogin", user_id)
+                        elif not checked_online:
+                            checked_online = True
+                            if not self._ensure_resident_session_online(resident_id, control, account, user_id, run_id, session_id):
+                                failed_attention = True
+                                break
                         outcome = self._run_batch_task(resident_id, control, account, user_id, layer, run_id, session_id, task, seq)
                         if outcome.get("stopped") or control.stop_event.is_set():
                             aborted = True
@@ -1391,6 +1404,11 @@ class ResidentService:
                         if outcome.get("needsAttention"):
                             failed_attention = True
                             break
+                    if not aborted and not failed_attention and not control.stop_event.is_set():
+                        try:
+                            self.runner.park_session(user_id)
+                        except Exception:
+                            LOGGER.exception("failed to park resident session %s after batch", user_id)
                     with control.condition:
                         control.finished_marks[user_id] = seq
                         if failed_attention:
@@ -1418,6 +1436,32 @@ class ResidentService:
                     control.workers.pop(user_id, None)
             with self.runner._state_lock:
                 self.runner._threads.discard(current_thread)
+
+    def _ensure_resident_session_online(self, resident_id: str, control: _ResidentControl, account: Any, user_id: str, run_id: str, session_id: str) -> bool:
+        """Resume an idle parked session on demand and log in again when the restored page lands on the login page."""
+        login = self.runner.settings.login or {}
+        marker = str(login.get("successPathExcludes") or "")
+        try:
+            probe = self.runner.worker.call("repl.eval", {"sessionId": session_id, "code": "await browser.url()"}, timeout=self.runner.settings.worker_timeout_seconds)
+        except Exception as error:
+            LOGGER.exception("failed to resume resident session %s", user_id)
+            self._mark_needs_attention(resident_id, user_id, "会话恢复失败：" + str(error)[:300], close_session=True)
+            return False
+        if not isinstance(probe, dict) or probe.get("ok") is not True:
+            detail = str((probe or {}).get("error") if isinstance(probe, dict) else "页面不可用")[:300]
+            self._mark_needs_attention(resident_id, user_id, "会话恢复失败：" + detail, close_session=True)
+            return False
+        current_url = str(probe.get("value") or "")
+        if not marker or marker not in current_url:
+            return True
+        # The parked page landed on the login page (server-side session expired): log in again on the same session.
+        result = self._login(run_id, account, session_id, self._next_step_index(run_id), resident_id)
+        if result.get("ok") is True:
+            with self.runner._state_lock:
+                self.runner._authenticated.add(session_id)
+            return True
+        self._mark_needs_attention(resident_id, user_id, str(result.get("error") or "登录失效后重新登录失败"), close_session=True)
+        return False
 
     def _run_batch_task(self, resident_id: str, control: _ResidentControl, account: Any, user_id: str, layer: str,
                         run_id: str, session_id: str, task: dict[str, Any], batch_seq: int) -> dict[str, Any]:

@@ -246,6 +246,21 @@ class OperationRunner:
                 self._contexts.pop(session.session_id, None)
             return True
 
+    def park_session(self, user_id: str) -> bool:
+        """Release the idle page renderer/REPL child while keeping the logged-in session and its BrowserContext."""
+        with self._session_lock:
+            with self._state_lock:
+                session = self._sessions.get(user_id)
+            if session is None:
+                return False
+            try:
+                self.worker.call("session.park", {"sessionId": session.session_id}, timeout=30)
+            except WorkerCallError as error:
+                if error.code != "SESSION_NOT_FOUND":
+                    raise RuntimeError(f"{error.code}: {error.message}") from error
+                return False
+            return True
+
     def close_all_sessions(self) -> None:
         for user_id in [item["userId"] for item in self.list_sessions()]:
             try:

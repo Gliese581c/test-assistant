@@ -39,6 +39,8 @@ class ObservedWorker(SimFakeWorker):
         self.macro_total_max = 0
         self.macro_calls: list[tuple[str, str]] = []
         self.macro_delay = 0.0
+        self.url_probe_value: str | None = None
+        self.url_probe_calls = 0
 
     def call(self, method: str, params: dict | None = None, *, timeout=None):
         params = params or {}
@@ -62,6 +64,12 @@ class ObservedWorker(SimFakeWorker):
             if error:
                 return {"ok": False, "error": error, "durationMs": 2}
             return {"ok": True, "output": "", "value": "ok", "durationMs": 2}
+        if method == "repl.eval" and code.strip() == "await browser.url()":
+            with self.obs_lock:
+                self.url_probe_calls += 1
+            if self.url_probe_value is not None:
+                return {"ok": True, "output": "", "value": self.url_probe_value, "durationMs": 1}
+            return {"ok": True, "output": "", "value": "https://example.test/index", "durationMs": 1}
         if method == "repl.eval":
             match = re.search(r'macro:\s*"?(ACT-\d+)', code)
             if match:
@@ -543,7 +551,8 @@ def test_daily_pause_blocks_new_module_slot_starts_until_resume(tmp_path: Path, 
         code, started = api(base, "POST", "/api/sim/runs", payload)
         assert code == 202, started
         sim_id = started["id"]
-        wait_for(lambda: app.worker.macro_total_active >= 1 and len(app.worker.macro_calls) >= 1, timeout=3, interval=0.01)
+        # Wait until both modules have an in-flight macro before pausing; pausing after only one call races the other module's admission.
+        wait_for(lambda: app.worker.macro_total_active >= 2 and len(app.worker.macro_calls) >= 2, timeout=3, interval=0.01)
         code, paused = api(base, "POST", "/api/sim/runs/" + sim_id + "/pause", {})
         assert code == 200 and paused["status"] == "paused"
         calls_at_pause = len(app.worker.macro_calls)

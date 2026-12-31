@@ -623,3 +623,44 @@ def test_resident_batches_start_interval_per_module_rotation_and_pool_pass_compl
         assert all(350 <= gap <= 750 for gap in gaps_ms), gaps_ms
     finally:
         stop_module_server(server, app)
+
+
+def test_resident_parks_idle_sessions_and_relogs_when_resumed_page_is_login(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    server, app = start_module_server(tmp_path, monkeypatch, login=True, max_browsers=2)
+    base = app.base_url
+    try:
+        tune_resident(app, interval=(350, 400), initial=10, jitter_ms=0, backoff=(10, 20), poll=0.01)
+        app.worker.login_delay = 0.01
+        app.worker.macro_delay = 0.01
+        macros = CAL["module_a"][:3]
+        payload = {
+            "accountSource": "custom", "seed": 17,
+            "modules": [{"moduleId": "module_a", "macroIds": macros, "userIds": ["alice", "bob"], "concurrency": 1}],
+        }
+        code, started = api(base, "POST", "/api/resident/runs", payload)
+        assert code == 202, started
+        rid = started["run"]["id"]
+        # All accounts keep an online session; idle pages are parked right after login instead of staying in memory.
+        parked = wait_for(lambda: (lambda s: s if len(s["accounts"]) == 2 and all(a["status"] == "active" and a["sessionOnline"] for a in s["accounts"]) and len(app.worker.parked_sessions) == 2 else None)(api(base, "GET", "/api/resident/runs/" + rid)[1]), timeout=6, interval=0.01)
+        assert len(app.runner.list_sessions()) == 2 and parked["run"]["onlineAccounts"] == 2
+        assert app.worker.park_calls >= 2
+
+        first = wait_for(lambda: (lambda s: s if sum(a["activitiesCompleted"] for a in s["accounts"]) >= 1 else None)(api(base, "GET", "/api/resident/runs/" + rid)[1]), timeout=6, interval=0.01)
+        assert {a["userId"]: a["activitiesCompleted"] for a in first["accounts"]} == {"alice": 1, "bob": 0}
+        assert len(app.runner.list_sessions()) == 2 and len(app.worker.parked_sessions) == 2
+        assert app.worker.park_calls >= 3
+        assert app.worker.url_probe_calls >= 1
+
+        # Next batch: the resumed page reports the login URL, so the worker logs in again on the same session before the macro.
+        before_logins = app.worker.login_calls
+        app.worker.url_probe_value = "https://example.invalid/login?redirect=%2Findex"
+        done = wait_for(lambda: (lambda s: s if s["run"]["status"] == "completed" else None)(api(base, "GET", "/api/resident/runs/" + rid)[1]), timeout=8, interval=0.02)
+        assert done["run"]["finishedAt"]
+        assert {a["userId"]: a["activitiesCompleted"] for a in done["accounts"]} == {"alice": 1, "bob": 1}
+        assert app.worker.login_calls == before_logins + 1
+        assert app.worker.url_probe_calls >= 2
+        assert all(a["status"] == "stopped" for a in done["accounts"])
+        assert app.runner.list_sessions() == [] and app.worker.parked_sessions == set()
+        assert app.runner.max_browsers == 2 and app.worker.max_sessions == 2
+    finally:
+        stop_module_server(server, app)
