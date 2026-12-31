@@ -9,4 +9,4 @@ Agent Notes 保存代码与当前文档无法承载的持久决策理由。路�
 Windows 桌面打包返工与防复发规则：[2026-12-23 复盘](implemented/process/2026-12-23-windows-packaging-retrospective.md)。
 OpenPencil MCP 前端设计流程：[2026-12-23 固化](implemented/process/2026-12-23-openpencil-frontend-workflow.md)。
 - 三卡工作台与常驻活跃：[2026-12-24 实现](implemented/feature/2026-12-24-resident-active-three-card-workbench.md)。
-- 常驻活跃空闲会话 park 与按需恢复：[2026-12-31 实现](implemented/architecture/2026-12-31-park-idle-resident-sessions.md)。
+- 常驻活跃按批次登录与退出登录：[2026-12-31 实现](implemented/architecture/2026-12-31-on-demand-batch-login-sessions.md)。

@@ -82,7 +82,7 @@ def test_resident_batches_per_module_rotation_pause_resume_and_auto_complete(tmp
     server, app = start_module_server(tmp_path, monkeypatch, max_browsers=1)
     base = app.base_url
     try:
-        tune_resident(app, interval=(800, 900), initial=30, poll=0.01)
+        tune_resident(app, interval=(1600, 1700), initial=30, poll=0.01)
         app.worker.macro_delay = 0.05
         macros = CAL["module_a"][:3]
         payload = {
@@ -96,8 +96,8 @@ def test_resident_batches_per_module_rotation_pause_resume_and_auto_complete(tmp
         assert run["status"] == "running" and run["taskType"] == "resident"
         assert run["poolSize"] == 4 and run["concurrencyTotal"] == 1 and run["moduleMode"] is True
         assert run["originalMaxBrowsers"] == 1 and run["raisedMaxBrowsers"] is True and run["currentMaxBrowsers"] == 4
-        assert run["intervalRangeMs"] == [800, 900] and run["initialOffsetMaxMs"] == 30
-        assert run["accountSource"] == "custom" and run["onlineAccounts"] in {0, 1, 2, 3, 4}
+        assert run["intervalRangeMs"] == [1600, 1700] and run["initialOffsetMaxMs"] == 30
+        assert run["accountSource"] == "custom" and run["onlineAccounts"] == 0
         assert started["config"]["schedulingMode"] == "batch" and started["config"]["batchSize"] == 1
         stored_module = started["config"]["modules"][0]
         assert stored_module["moduleId"] == "module_a" and stored_module["moduleName"] == "模块 A"
@@ -108,30 +108,34 @@ def test_resident_batches_per_module_rotation_pause_resume_and_auto_complete(tmp
         assert len(started["accounts"]) == 4
         for account in started["accounts"]:
             assert account["moduleId"] == "module_a" and account["moduleName"] == "模块 A"
-            assert account["status"] in {"starting", "active"}
+            assert account["status"] == "waiting"
 
-        online_snapshot = wait_for(lambda: (lambda snap: snap if len(snap["accounts"]) == 4 and all(a["sessionOnline"] and a["status"] == "active" for a in snap["accounts"]) else None)(api(base, "GET", "/api/resident/runs/" + rid)[1]), timeout=6, interval=0.01)
-        assert online_snapshot["run"]["onlineAccounts"] == 4 and len(app.runner.list_sessions()) == 4
-        assert all(item["moduleId"] == "module_a" and item["moduleName"] == "模块 A" for item in online_snapshot["accounts"])
+        initial = api(base, "GET", "/api/resident/runs/" + rid)[1]
+        assert all(a["status"] == "waiting" and not a["sessionOnline"] for a in initial["accounts"])
+        assert len(app.runner.list_sessions()) == 0
+        assert all(item["moduleId"] == "module_a" and item["moduleName"] == "模块 A" for item in initial["accounts"])
 
-        # First batch contains only concurrency N accounts (module order alice first); other accounts stay online waiting.
+        # First batch logs in only concurrency N accounts (alice first); they stay online after finishing until the next batch starts.
         first = wait_for(lambda: (lambda s: s if sum(a["activitiesCompleted"] for a in s["accounts"]) == 1 else None)(api(base, "GET", "/api/resident/runs/" + rid)[1]), timeout=4, interval=0.01)
         counts = {a["userId"]: a["activitiesCompleted"] for a in first["accounts"]}
         assert counts == {"alice": 1, "bob": 0, "carol": 0, "dave": 0}
         summary = first["modules"][0]
-        assert summary["online"] == 4 and summary["concurrency"] == 1
-        assert summary["executing"] <= 1 and summary["waiting"] == summary["online"] - summary["executing"]
-        assert all(a["sessionOnline"] and a["status"] == "active" for a in first["accounts"])
+        assert summary["online"] == 1 and summary["concurrency"] == 1 and summary["executing"] == 0 and summary["waiting"] == 1
+        assert {a["userId"]: (a["status"], a["sessionOnline"]) for a in first["accounts"]} == {
+            "alice": ("active", True), "bob": ("waiting", False), "carol": ("waiting", False), "dave": ("waiting", False),
+        }
+        assert len(app.runner.list_sessions()) == 1
+        assert app.worker.peak_sessions == 1 and app.worker.session_open_calls == 1
         for account in first["accounts"]:
-            assert account["nextDueAt"] is not None and parse_ts(account["nextDueAt"]) > time.time()
+            assert account["nextDueAt"] is not None
 
-        # Pause keeps all sessions and prevents the next batch from starting even after its start time passes.
+        # The completed batch's one session stays online while paused; other accounts stay logged out.
         code, paused = api(base, "POST", "/api/resident/runs/" + rid + "/pause", {})
         assert code == 200 and paused["run"]["status"] == "paused"
         time.sleep(1.0)
         held = api(base, "GET", "/api/resident/runs/" + rid)[1]
         assert sum(a["activitiesCompleted"] for a in held["accounts"]) == 1
-        assert held["run"]["status"] == "paused" and len(app.runner.list_sessions()) == 4 and app.runner.max_browsers == 4
+        assert held["run"]["status"] == "paused" and len(app.runner.list_sessions()) == 1 and app.runner.max_browsers == 4
         code, resumed = api(base, "POST", "/api/resident/runs/" + rid + "/resume", {})
         assert code == 200 and resumed["run"]["status"] == "running"
         wait_for(lambda: sum(a["activitiesCompleted"] for a in api(base, "GET", "/api/resident/runs/" + rid)[1]["accounts"]) >= 2, timeout=3, interval=0.01)
@@ -142,12 +146,13 @@ def test_resident_batches_per_module_rotation_pause_resume_and_auto_complete(tmp
         assert all(a["activitiesCompleted"] == 1 for a in done["accounts"])
         assert all(a["status"] == "stopped" for a in done["accounts"])
         assert app.runner.max_browsers == 1 and app.worker.max_sessions == 1 and app.runner.list_sessions() == []
+        assert app.worker.peak_sessions == 1 and app.worker.session_open_calls == 4
         assert done["run"]["onlineAccounts"] == 0 and done["run"]["currentMaxBrowsers"] == 1
         assert done["modules"][0]["online"] == 0 and done["modules"][0]["executing"] == 0 and done["modules"][0]["waiting"] == 0
         assert api(base, "GET", "/api/resident/active")[1]["run"] is None
         assert app.worker.macro_max.get("module_a", 0) <= 1 and app.worker.macro_total_max <= 1
         code, audit = api(base, "GET", "/api/resident/runs/" + rid + "/audit")
-        assert code == 200 and audit["task"]["intervalRangeMs"] == [800, 900] and audit["task"]["moduleMode"] is True
+        assert code == 200 and audit["task"]["intervalRangeMs"] == [1600, 1700] and audit["task"]["moduleMode"] is True
         assert len(audit["modules"]) == 1
         for account in audit["accounts"]:
             assert account["moduleId"] == "module_a" and account["moduleName"] == "模块 A"
@@ -202,7 +207,7 @@ def test_resident_overlapping_accounts_run_modules_in_same_batch_and_pool_pass_c
     server, app = start_module_server(tmp_path, monkeypatch, login=True, max_browsers=2)
     base = app.base_url
     try:
-        tune_resident(app, interval=(500, 550), initial=10, jitter_ms=0, backoff=(10, 20), poll=0.01)
+        tune_resident(app, interval=(1300, 1400), initial=10, jitter_ms=0, backoff=(10, 20), poll=0.01)
         app.worker.login_delay = 0.02
         app.worker.macro_delay = 0.05
         macros_a = CAL["module_a"][:3]
@@ -229,15 +234,21 @@ def test_resident_overlapping_accounts_run_modules_in_same_batch_and_pool_pass_c
         assert {account["userId"]: account["moduleId"] for account in started["accounts"]} == {
             "alice": "module_a", "bob": "module_a", "carol": "module_b",
         }
-        wait_for(lambda: (lambda s: s if len(s["accounts"]) == 3 and all(a["status"] == "active" and a["sessionOnline"] for a in s["accounts"]) else None)(api(base, "GET", "/api/resident/runs/" + rid)[1]), timeout=8, interval=0.01)
+        started_initial = api(base, "GET", "/api/resident/runs/" + rid)[1]
+        assert all(a["status"] == "waiting" and not a["sessionOnline"] for a in started_initial["accounts"])
+        assert app.runner.list_sessions() == []
 
-        # Batch 1: module A and module B each rotate to alice; alice runs one macro for each module sequentially in the same batch.
-        first = wait_for(lambda: (lambda s: s if sum(a["activitiesCompleted"] for a in s["accounts"]) == 2 and all(a["status"] == "active" and a["sessionOnline"] for a in s["accounts"]) else None)(api(base, "GET", "/api/resident/runs/" + rid)[1]), timeout=4, interval=0.01)
+        # Batch 1: module A and module B each rotate to alice; only alice logs in once and runs one macro for each module sequentially.
+        first = wait_for(lambda: (lambda s: s if sum(a["activitiesCompleted"] for a in s["accounts"]) == 2 else None)(api(base, "GET", "/api/resident/runs/" + rid)[1]), timeout=4, interval=0.01)
         counts = {a["userId"]: a["activitiesCompleted"] for a in first["accounts"]}
         assert counts == {"alice": 2, "bob": 0, "carol": 0}
+        assert {a["userId"]: (a["status"], a["sessionOnline"]) for a in first["accounts"]} == {
+            "alice": ("active", True), "bob": ("waiting", False), "carol": ("waiting", False),
+        }
         for item in first["modules"]:
-            assert item["online"] == 2 and item["concurrency"] == 1 and item["executing"] <= 1
-        assert len(app.runner.list_sessions()) == 3 and app.runner.max_browsers == 3
+            assert item["online"] == 1 and item["concurrency"] == 1 and item["executing"] == 0
+        assert len(app.runner.list_sessions()) == 1 and app.runner.max_browsers == 3
+        assert app.worker.peak_sessions == 1
 
         done = wait_for(lambda: (lambda s: s if s["run"]["status"] == "completed" else None)(api(base, "GET", "/api/resident/runs/" + rid)[1]), timeout=6, interval=0.02)
         assert done["run"]["finishedAt"] and app.runner.max_browsers == 2 and app.worker.max_sessions == 2 and app.runner.list_sessions() == []
@@ -246,6 +257,7 @@ def test_resident_overlapping_accounts_run_modules_in_same_batch_and_pool_pass_c
         assert app.worker.macro_total_max <= 2
         assert app.worker.login_calls == 3 and app.worker.login_max <= 2
         assert sum(1 for method, _params in app.worker.calls if method == "session.open") == 3
+        assert app.worker.session_open_calls == 3 and app.worker.peak_sessions == 2
         code, audit = api(base, "GET", "/api/resident/runs/" + rid + "/audit")
         assert code == 200
         audit_by_user = {account["userId"]: account for account in audit["accounts"]}
@@ -269,7 +281,7 @@ def test_resident_daily_sample_reuses_overlapping_module_membership(tmp_path: Pa
     server, app = start_module_server(tmp_path, monkeypatch, max_browsers=3)
     base = app.base_url
     try:
-        tune_resident(app, interval=(500, 550), initial=10, poll=0.01)
+        tune_resident(app, interval=(1300, 1400), initial=10, poll=0.01)
         app.worker.macro_delay = 0.02
         daily_payload = {
             "scenarioId": "daily-readonly", "intensity": "light", "seed": 41,
@@ -293,6 +305,8 @@ def test_resident_daily_sample_reuses_overlapping_module_membership(tmp_path: Pa
                 {"moduleId": "module_b", "macroIds": macros_b, "concurrency": 2},
             ],
         }
+        base_opens = app.worker.session_open_calls
+        app.worker.peak_sessions = 0
         code, started = api(base, "POST", "/api/resident/runs", sample_req)
         assert code == 202, started
         rid = started["run"]["id"]
@@ -302,10 +316,12 @@ def test_resident_daily_sample_reuses_overlapping_module_membership(tmp_path: Pa
         assert {account["userId"]: account["moduleIds"] for account in started["accounts"]} == {
             "alice": ["module_a", "module_b"], "bob": ["module_a"], "carol": ["module_b"],
         }
-        running = wait_for(lambda: (lambda s: s if len(s["accounts"]) == 3 and all(a["status"] == "active" and a["sessionOnline"] for a in s["accounts"]) else None)(api(base, "GET", "/api/resident/runs/" + rid)[1]), timeout=8, interval=0.01)
-        assert running["run"]["onlineAccounts"] == 3 and len(app.runner.list_sessions()) == 3 and app.runner.max_browsers == 3
+        running = api(base, "GET", "/api/resident/runs/" + rid)[1]
+        assert all(a["status"] == "waiting" and not a["sessionOnline"] for a in running["accounts"])
+        assert running["run"]["onlineAccounts"] == 0 and len(app.runner.list_sessions()) == 0 and app.runner.max_browsers == 3
         done = wait_for(lambda: (lambda s: s if s["run"]["status"] == "completed" else None)(api(base, "GET", "/api/resident/runs/" + rid)[1]), timeout=8, interval=0.02)
         assert done["run"]["finishedAt"] and app.runner.list_sessions() == [] and app.runner.max_browsers == 3
+        assert app.worker.peak_sessions == 3 and app.worker.session_open_calls == base_opens + 5
         assert {account["userId"]: account["activitiesCompleted"] for account in done["accounts"]} == {"alice": 3, "bob": 1, "carol": 2}
         code, audit = api(base, "GET", "/api/resident/runs/" + rid + "/audit")
         assert code == 200
@@ -323,30 +339,36 @@ def test_resident_login_gate_k2_is_separate_from_activity_n(tmp_path: Path, monk
     server, app = start_module_server(tmp_path, monkeypatch, login=True, max_browsers=2)
     base = app.base_url
     try:
-        tune_resident(app, interval=(500, 500), initial=5, backoff=(10, 20), poll=0.01)
+        tune_resident(app, interval=(1400, 1400), initial=5, backoff=(10, 20), poll=0.01)
         app.worker.login_delay = 0.08
         app.worker.macro_delay = 0.005
         payload = {
             "accountSource": "custom", "seed": 5,
-            "modules": [{"moduleId": "module_a", "macroIds": CAL["module_a"][:2], "userIds": ["alice", "bob", "carol"], "concurrency": 1}],
+            "modules": [
+                {"moduleId": "module_a", "macroIds": CAL["module_a"][:2], "userIds": ["alice", "bob", "carol"], "concurrency": 1},
+                {"moduleId": "module_b", "macroIds": CAL["module_b"][:2], "userIds": ["bob", "carol"], "concurrency": 1},
+            ],
         }
         code, started = api(base, "POST", "/api/resident/runs", payload)
         assert code == 202, started
         rid = started["run"]["id"]
         assert started["run"]["originalMaxBrowsers"] == 2 and started["run"]["raisedMaxBrowsers"] is True and started["run"]["currentMaxBrowsers"] == 3
-        assert started["run"]["concurrencyTotal"] == 1
-        snap = wait_for(lambda: (lambda s: s if len(s["accounts"]) == 3 and all(a["status"] == "active" and a["sessionOnline"] for a in s["accounts"]) else None)(api(base, "GET", "/api/resident/runs/" + rid)[1]), timeout=10, interval=0.01)
-        assert app.worker.login_calls == 3 and app.worker.login_max == 2
-        assert app.runner.max_browsers == 3 and app.worker.max_sessions == 3 and len(app.runner.list_sessions()) == 3
-        assert snap["modules"][0]["online"] == 3 and snap["modules"][0]["concurrency"] == 1
-        for account in snap["accounts"]:
-            assert account["loginAttempts"] == 1 and account["error"] is None
-            assert account["moduleId"] == "module_a" and account["moduleName"] == "模块 A"
-        done = wait_for(lambda: (lambda s: s if s["run"]["status"] == "completed" else None)(api(base, "GET", "/api/resident/runs/" + rid)[1]), timeout=8, interval=0.02)
+        assert started["run"]["concurrencyTotal"] == 2
+        assert all(a["status"] == "waiting" and not a["sessionOnline"] for a in started["accounts"])
+        assert app.runner.list_sessions() == []
+        # Batch 1 logs in alice (module A) and bob (module B) concurrently; both pass the K=2 login gate while activity N=1 still applies.
+        first = wait_for(lambda: (lambda s: s if sum(a["activitiesCompleted"] for a in s["accounts"]) == 2 else None)(api(base, "GET", "/api/resident/runs/" + rid)[1]), timeout=10, interval=0.01)
+        assert {account["userId"]: account["activitiesCompleted"] for account in first["accounts"]} == {"alice": 1, "bob": 1, "carol": 0}
+        assert len(app.runner.list_sessions()) == 2 and app.worker.peak_sessions == 2
+        done = wait_for(lambda: (lambda s: s if s["run"]["status"] == "completed" else None)(api(base, "GET", "/api/resident/runs/" + rid)[1]), timeout=10, interval=0.02)
         assert done["run"]["finishedAt"]
-        assert {account["userId"]: account["activitiesCompleted"] for account in done["accounts"]} == {"alice": 1, "bob": 1, "carol": 1}
-        assert app.worker.macro_max.get("module_a") == 1
+        assert {account["userId"]: account["activitiesCompleted"] for account in done["accounts"]} == {"alice": 1, "bob": 2, "carol": 1}
+        assert app.worker.login_calls == 4 and app.worker.login_max == 2
+        assert app.worker.session_open_calls == 4 and app.worker.peak_sessions == 2
+        assert app.worker.macro_max.get("module_a") == 1 and app.worker.macro_max.get("module_b") == 1
+        assert app.worker.macro_total_max <= 2
         assert app.runner.max_browsers == 2 and app.worker.max_sessions == 2 and app.runner.list_sessions() == []
+        assert all(account["status"] == "stopped" for account in done["accounts"])
     finally:
         stop_module_server(server, app)
 def test_resident_transient_login_retry_success_on_clean_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -355,6 +377,7 @@ def test_resident_transient_login_retry_success_on_clean_session(tmp_path: Path,
     try:
         tune_resident(app, interval=(60_000, 61_000), initial=80, backoff=(250, 250), poll=0.01)
         app.worker.login_errors = ["Page.loadEventFired: timeout"]
+        app.worker.macro_delay = 0.2
         payload = {
             "accountSource": "custom", "seed": 6,
             "modules": [{"moduleId": "module_a", "macroIds": CAL["module_a"][:2], "userIds": ["alice"], "concurrency": 1}],
@@ -419,7 +442,7 @@ def test_resident_login_exhaustion_keeps_run_for_manual_recovery_and_non_retry(t
         code, recovered = api(base, "POST", "/api/resident/runs/" + rid + "/accounts/alice/resume", {})
         assert code == 200, recovered
         account = recovered["accounts"][0]
-        assert account["status"] in {"starting", "active"} and account["error"] is None
+        assert account["status"] == "waiting" and account["error"] is None
         assert account["moduleId"] == "module_a" and account["moduleName"] == "模块 A"
         done = wait_for(lambda: (lambda s: s if s["run"]["status"] == "completed" else None)(api(base, "GET", "/api/resident/runs/" + rid)[1]), timeout=4, interval=0.02)
         account = done["accounts"][0]
@@ -451,7 +474,7 @@ def test_resident_daily_sample_reuse_locks_accounts_and_modules(tmp_path: Path, 
     server, app = start_module_server(tmp_path, monkeypatch, max_browsers=3)
     base = app.base_url
     try:
-        tune_resident(app, interval=(450, 500), initial=10, poll=0.01)
+        tune_resident(app, interval=(1400, 1450), initial=10, poll=0.01)
         app.worker.macro_delay = 0.01
         daily_payload = {
             "scenarioId": "daily-readonly", "intensity": "light", "seed": 5,
@@ -474,6 +497,8 @@ def test_resident_daily_sample_reuse_locks_accounts_and_modules(tmp_path: Path, 
             {"moduleId": "module_b", "macroIds": class_macros, "concurrency": 1},
         ]
         sample_req = {"accountSource": "daily-sample", "dailyRunId": daily_id, "title": "沿用样本", "seed": 9, "modules": sample_modules}
+        base_opens = app.worker.session_open_calls
+        app.worker.peak_sessions = 0
         code, started = api(base, "POST", "/api/resident/runs", sample_req)
         assert code == 202, started
         rid = started["run"]["id"]
@@ -487,11 +512,15 @@ def test_resident_daily_sample_reuse_locks_accounts_and_modules(tmp_path: Path, 
         assert stored["module_a"]["userIds"] == ["alice", "bob"] and stored["module_a"]["macroIds"] == base_macros and stored["module_a"]["macroCount"] == 3
         assert stored["module_b"]["userIds"] == ["carol"] and stored["module_b"]["macroIds"] == class_macros and stored["module_b"]["macroCount"] == 2
         assert stored["module_a"]["concurrency"] == 1 and stored["module_b"]["concurrency"] == 1
-        running = wait_for(lambda: (lambda s: s if len(s["accounts"]) == 3 and all(a["status"] == "active" and a["sessionOnline"] for a in s["accounts"]) else None)(api(base, "GET", "/api/resident/runs/" + rid)[1]), timeout=8, interval=0.01)
-        assert len(app.runner.list_sessions()) == 3 and app.runner.max_browsers == 3 and app.worker.max_sessions == 3
+        running = wait_for(lambda: (lambda s: s if sum(a["activitiesCompleted"] for a in s["accounts"]) == 2 else None)(api(base, "GET", "/api/resident/runs/" + rid)[1]), timeout=8, interval=0.01)
+        assert {a["userId"]: (a["status"], a["sessionOnline"]) for a in running["accounts"]} == {
+            "alice": ("active", True), "bob": ("waiting", False), "carol": ("active", True),
+        }
+        assert len(app.runner.list_sessions()) == 2 and app.worker.peak_sessions == 2
         done = wait_for(lambda: (lambda s: s if s["run"]["status"] == "completed" else None)(api(base, "GET", "/api/resident/runs/" + rid)[1]), timeout=8, interval=0.02)
         assert done["run"]["finishedAt"] and app.runner.list_sessions() == []
         assert app.runner.max_browsers == 3 and app.worker.max_sessions == 3
+        assert app.worker.session_open_calls == base_opens + 4 and app.worker.peak_sessions == 2
         assert {a["userId"]: a["activitiesCompleted"] for a in done["accounts"]} == {"alice": 1, "bob": 1, "carol": 2}
         code, audit = api(base, "GET", "/api/resident/runs/" + rid + "/audit")
         assert code == 200
@@ -569,7 +598,7 @@ def test_resident_resume_account_waits_for_old_worker_cleanup_without_stuck_star
         code, recovered = api(base, "POST", "/api/resident/runs/" + rid + "/accounts/alice/resume", {})
         assert code == 200, recovered
         account = recovered["accounts"][0]
-        assert account["status"] in {"starting", "active"} and account["error"] is None
+        assert account["status"] == "waiting" and account["error"] is None
         done = wait_for(lambda: (lambda s: s if s["run"]["status"] == "completed" else None)(api(base, "GET", "/api/resident/runs/" + rid)[1]), timeout=4, interval=0.02)
         account = done["accounts"][0]
         assert account["status"] == "stopped" and account["error"] is None
@@ -584,7 +613,7 @@ def test_resident_batches_start_interval_per_module_rotation_and_pool_pass_compl
     server, app = start_module_server(tmp_path, monkeypatch, max_browsers=2)
     base = app.base_url
     try:
-        tune_resident(app, interval=(400, 500), initial=20, poll=0.01)
+        tune_resident(app, interval=(1500, 1600), initial=20, poll=0.01)
         app.worker.macro_delay = 0.02
         macros = CAL["module_a"][:3]
         payload = {
@@ -595,18 +624,24 @@ def test_resident_batches_start_interval_per_module_rotation_and_pool_pass_compl
         assert code == 202, started
         rid = started["run"]["id"]
         assert started["run"]["poolSize"] == 5 and started["run"]["concurrencyTotal"] == 2
-        assert started["config"]["batchSize"] == 2 and started["run"]["intervalRangeMs"] == [400, 500]
-        wait_for(lambda: (lambda s: s if all(a["status"] == "active" and a["sessionOnline"] for a in s["accounts"]) else None)(api(base, "GET", "/api/resident/runs/" + rid)[1]), timeout=6, interval=0.01)
-        # Batch 1 runs exactly N=2 accounts (alice,bob); the other three wait online.
+        assert started["config"]["batchSize"] == 2 and started["run"]["intervalRangeMs"] == [1500, 1600]
+        initial = api(base, "GET", "/api/resident/runs/" + rid)[1]
+        assert all(a["status"] == "waiting" and not a["sessionOnline"] for a in initial["accounts"])
+        assert app.runner.list_sessions() == []
+        # Batch 1 runs exactly N=2 accounts (alice,bob); only they are logged in, and they stay online until the next batch starts.
         first = wait_for(lambda: (lambda s: s if sum(a["activitiesCompleted"] for a in s["accounts"]) == 2 else None)(api(base, "GET", "/api/resident/runs/" + rid)[1]), timeout=4, interval=0.01)
         assert {a["userId"]: a["activitiesCompleted"] for a in first["accounts"]} == {"alice": 1, "bob": 1, "carol": 0, "dave": 0, "erin": 0}
-        assert all(a["sessionOnline"] for a in first["accounts"]) and len(app.runner.list_sessions()) == 5
+        assert {a["userId"]: (a["status"], a["sessionOnline"]) for a in first["accounts"]} == {
+            "alice": ("active", True), "bob": ("active", True), "carol": ("waiting", False), "dave": ("waiting", False), "erin": ("waiting", False),
+        }
+        assert len(app.runner.list_sessions()) == 2 and app.worker.peak_sessions == 2
         done = wait_for(lambda: (lambda s: s if s["run"]["status"] == "completed" else None)(api(base, "GET", "/api/resident/runs/" + rid)[1]), timeout=8, interval=0.02)
         assert done["run"]["finishedAt"]
         assert {a["userId"]: a["activitiesCompleted"] for a in done["accounts"]} == {"alice": 2, "bob": 1, "carol": 1, "dave": 1, "erin": 1}
         assert app.worker.macro_max.get("module_a", 0) <= 2 and app.worker.macro_total_max <= 2
         assert set(app.worker.macro_max) == {"module_a"}
         assert app.runner.list_sessions() == [] and app.runner.max_browsers == 2 and app.worker.max_sessions == 2
+        assert app.worker.session_open_calls == 6 and app.worker.peak_sessions == 2
         code, audit = api(base, "GET", "/api/resident/runs/" + rid + "/audit")
         assert code == 200
         by_batch: dict[int, list[tuple[str, float]]] = {}
@@ -620,47 +655,51 @@ def test_resident_batches_start_interval_per_module_rotation_and_pool_pass_compl
         assert {uid for uid, _ts in by_batch[3]} == {"alice", "erin"}
         starts = [min(ts for _uid, ts in by_batch[seq]) for seq in (1, 2, 3)]
         gaps_ms = [round((starts[index + 1] - starts[index]) * 1000) for index in range(2)]
-        assert all(350 <= gap <= 750 for gap in gaps_ms), gaps_ms
+        assert all(1300 <= gap <= 2000 for gap in gaps_ms), gaps_ms
     finally:
         stop_module_server(server, app)
 
 
-def test_resident_parks_idle_sessions_and_relogs_when_resumed_page_is_login(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_resident_sessions_stay_logged_in_until_next_batch_and_n_caps_logged_in_users(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     server, app = start_module_server(tmp_path, monkeypatch, login=True, max_browsers=2)
     base = app.base_url
     try:
-        tune_resident(app, interval=(350, 400), initial=10, jitter_ms=0, backoff=(10, 20), poll=0.01)
-        app.worker.login_delay = 0.01
+        tune_resident(app, interval=(1500, 1600), initial=10, jitter_ms=0, backoff=(10, 20), poll=0.01)
+        app.worker.login_delay = 0.02
         app.worker.macro_delay = 0.01
-        macros = CAL["module_a"][:3]
+        macros_a = CAL["module_a"][:3]
+        macros_b = CAL["module_b"][:3]
         payload = {
             "accountSource": "custom", "seed": 17,
-            "modules": [{"moduleId": "module_a", "macroIds": macros, "userIds": ["alice", "bob"], "concurrency": 1}],
+            "modules": [
+                {"moduleId": "module_a", "macroIds": macros_a, "userIds": ["alice", "bob", "carol", "dave"], "concurrency": 2},
+                {"moduleId": "module_b", "macroIds": macros_b, "userIds": ["alice", "bob", "carol", "dave"], "concurrency": 2},
+            ],
         }
         code, started = api(base, "POST", "/api/resident/runs", payload)
         assert code == 202, started
         rid = started["run"]["id"]
-        # All accounts keep an online session; idle pages are parked right after login instead of staying in memory.
-        parked = wait_for(lambda: (lambda s: s if len(s["accounts"]) == 2 and all(a["status"] == "active" and a["sessionOnline"] for a in s["accounts"]) and len(app.worker.parked_sessions) == 2 else None)(api(base, "GET", "/api/resident/runs/" + rid)[1]), timeout=6, interval=0.01)
-        assert len(app.runner.list_sessions()) == 2 and parked["run"]["onlineAccounts"] == 2
-        assert app.worker.park_calls >= 2
-
-        first = wait_for(lambda: (lambda s: s if sum(a["activitiesCompleted"] for a in s["accounts"]) >= 1 else None)(api(base, "GET", "/api/resident/runs/" + rid)[1]), timeout=6, interval=0.01)
-        assert {a["userId"]: a["activitiesCompleted"] for a in first["accounts"]} == {"alice": 1, "bob": 0}
-        assert len(app.runner.list_sessions()) == 2 and len(app.worker.parked_sessions) == 2
-        assert app.worker.park_calls >= 3
-        assert app.worker.url_probe_calls >= 1
-
-        # Next batch: the resumed page reports the login URL, so the worker logs in again on the same session before the macro.
-        before_logins = app.worker.login_calls
-        app.worker.url_probe_value = "https://example.invalid/login?redirect=%2Findex"
+        assert started["run"]["poolSize"] == 4 and started["run"]["concurrencyTotal"] == 4
+        # Nobody logs in at startup: the whole 4-account pool stays logged out until the first batch picks alice+bob.
+        initial = api(base, "GET", "/api/resident/runs/" + rid)[1]
+        assert all(a["status"] == "waiting" and not a["sessionOnline"] for a in initial["accounts"])
+        assert app.runner.list_sessions() == [] and app.worker.login_calls == 0
+        # Batch 1 (N=2 per module, same accounts in both modules) logs in only alice+bob; they run 2 macros each and stay online.
+        first = wait_for(lambda: (lambda s: s if sum(a["activitiesCompleted"] for a in s["accounts"]) == 4 else None)(api(base, "GET", "/api/resident/runs/" + rid)[1]), timeout=6, interval=0.01)
+        assert {a["userId"]: a["activitiesCompleted"] for a in first["accounts"]} == {"alice": 2, "bob": 2, "carol": 0, "dave": 0}
+        assert {a["userId"]: (a["status"], a["sessionOnline"]) for a in first["accounts"]} == {
+            "alice": ("active", True), "bob": ("active", True), "carol": ("waiting", False), "dave": ("waiting", False),
+        }
+        assert len(app.runner.list_sessions()) == 2 and app.worker.peak_sessions == 2 and app.runner.max_browsers == 4
+        assert app.worker.login_calls == 2 and app.worker.park_calls == 0
+        # Batch 2 releases alice+bob before logging in carol+dave; logged-in sessions never exceed concurrency N=2.
         done = wait_for(lambda: (lambda s: s if s["run"]["status"] == "completed" else None)(api(base, "GET", "/api/resident/runs/" + rid)[1]), timeout=8, interval=0.02)
         assert done["run"]["finishedAt"]
-        assert {a["userId"]: a["activitiesCompleted"] for a in done["accounts"]} == {"alice": 1, "bob": 1}
-        assert app.worker.login_calls == before_logins + 1
-        assert app.worker.url_probe_calls >= 2
+        assert {a["userId"]: a["activitiesCompleted"] for a in done["accounts"]} == {"alice": 2, "bob": 2, "carol": 2, "dave": 2}
+        assert app.worker.login_calls == 4 and app.worker.login_max == 2
+        assert app.worker.session_open_calls == 4 and app.worker.peak_sessions == 2
+        assert app.worker.park_calls == 0
         assert all(a["status"] == "stopped" for a in done["accounts"])
-        assert app.runner.list_sessions() == [] and app.worker.parked_sessions == set()
-        assert app.runner.max_browsers == 2 and app.worker.max_sessions == 2
+        assert app.runner.list_sessions() == [] and app.runner.max_browsers == 2 and app.worker.max_sessions == 2
     finally:
         stop_module_server(server, app)

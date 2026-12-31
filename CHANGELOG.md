@@ -2,6 +2,18 @@
 
 本项目采用语义化版本（SemVer），每个可发布快照以 annotated git tag `vX.Y.Z` 标记。发布时 tag 去掉 `v` 必须与根目录 `package.json`、`desktop/package.json`、`desktop/package-lock.json`、`apps/assistant/pyproject.toml`、`test_assistant.__version__`、`packages/execution/*/package.json` 与 `BROWSER_CORE_VERSION` 完全一致；安装器版本、外层引导器名称与发布资产名由构建脚本按该版本动态生成，不再在 NSIS 或 wrapper 中硬编码。`pnpm version:check` / `scripts/release-version.mjs --tag vX.Y.Z` 执行门禁；已发布 tag 不移动、不重写，变更追加到本文件顶部。
 
+## [v0.7.0] - 2026-12-31
+
+### 体验优化
+
+- 常驻活跃的并发数现在同时限制同时登录的账号数和同时执行的宏数；未被本批选中的账号不再提前登录。
+- 每个批次只登录本批选中的账号，任务完成后保持在线到下一批开始前，再自动退出登录并释放浏览器会话。
+- 启动后不再等待整个账号池登录，首批活动更快开始；恢复需处理账号后会在后续批次重新登录执行。
+
+### 其他变更
+
+- 暂停时保留已登录的上一批会话；停止或完成时仍关闭全部会话并恢复原并发槽设置。
+
 ## [v0.6.0] - 2026-12-31
 
 ### 体验优化

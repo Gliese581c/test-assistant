@@ -587,7 +587,7 @@ test("resident daily-sample locks sample modules and sends account-source payloa
   assert.match(html, /随样本沿用/);
   assert.match(html, /账号归属来自日常样本 · 已锁定/);
   assert.match(html, /按模块配置并发与宏/);
-  assert.match(html, /在线账号与全局槽/);
+  assert.match(html, /账号池与全局槽/);
   assert.match(html, /自动匹配/);
   assert.match(html, /全局在线槽 ≥32/);
   assert.match(html, /原设置 15，停止常驻后恢复/);
@@ -702,12 +702,12 @@ test("resident running panel shows module concurrency summary, module column, co
   const sample = buildSampleModules();
   const due = new Date(Date.now() + (6 * 60 + 12) * 1000).toISOString();
   const accounts = [
-    { userId: "user-01", displayName: "成员01", role: "业务工程师", moduleId: "module_a", moduleName: "模块 A", status: "active", nextDueAt: due, lastMacroTitle: "通用只读查询", lastActivityAt: "2026-12-24T02:00:00Z", lastResult: "completed", lastDurationMs: 4800, activitiesCompleted: 6, activitiesFailed: 0 },
-    { userId: "user-02", displayName: "成员02", role: "审核员", moduleId: "module_b", moduleName: "模块 B", status: "active", nextDueAt: due, lastMacroTitle: "通用查询", lastActivityAt: "2026-12-24T02:00:00Z", lastResult: "completed", lastDurationMs: 6800, activitiesCompleted: 5 },
-    { userId: "user-03", displayName: "成员03", role: "数字化工程师", moduleId: "module_c", moduleName: "模块 C", status: "needs_attention", error: "登录已失效", lastActivityAt: "2026-12-24T01:59:00Z", lastResult: "failed", activitiesCompleted: 4, activitiesFailed: 1 },
-    { userId: "user-04", displayName: "成员04", role: "业务工程师", moduleId: "module_d", moduleName: "模块 D", status: "active", nextDueAt: due, lastMacroTitle: "通用查询", lastActivityAt: "2026-12-24T02:00:00Z", lastResult: "completed", lastDurationMs: 6300, activitiesCompleted: 5 },
-    { userId: "user-05", displayName: "成员05", role: "业务工程师", moduleId: "module_d", moduleName: "模块 D", status: "needs_attention", error: "验证码待处理", lastActivityAt: "2026-12-24T01:58:00Z", lastResult: "failed", activitiesCompleted: 3, activitiesFailed: 1 },
-    { userId: "user-06", displayName: "成员06", role: "财务审核", moduleId: "module_a", moduleName: "模块 A", status: "queued", nextDueAt: due, activitiesCompleted: 2 },
+    { userId: "user-01", displayName: "成员01", role: "业务工程师", moduleId: "module_a", moduleName: "模块 A", status: "active", sessionOnline: true, nextDueAt: due, lastMacroTitle: "通用只读查询", lastActivityAt: "2026-12-24T02:00:00Z", lastResult: "completed", lastDurationMs: 4800, activitiesCompleted: 6, activitiesFailed: 0 },
+    { userId: "user-02", displayName: "成员02", role: "审核员", moduleId: "module_b", moduleName: "模块 B", status: "active", sessionOnline: true, nextDueAt: due, lastMacroTitle: "通用查询", lastActivityAt: "2026-12-24T02:00:00Z", lastResult: "completed", lastDurationMs: 6800, activitiesCompleted: 5 },
+    { userId: "user-03", displayName: "成员03", role: "数字化工程师", moduleId: "module_c", moduleName: "模块 C", status: "needs_attention", sessionOnline: false, error: "登录已失效", lastActivityAt: "2026-12-24T01:59:00Z", lastResult: "failed", activitiesCompleted: 4, activitiesFailed: 1 },
+    { userId: "user-04", displayName: "成员04", role: "业务工程师", moduleId: "module_d", moduleName: "模块 D", status: "active", sessionOnline: true, nextDueAt: due, lastMacroTitle: "通用查询", lastActivityAt: "2026-12-24T02:00:00Z", lastResult: "completed", lastDurationMs: 6300, activitiesCompleted: 5 },
+    { userId: "user-05", displayName: "成员05", role: "业务工程师", moduleId: "module_d", moduleName: "模块 D", status: "needs_attention", sessionOnline: false, error: "验证码待处理", lastActivityAt: "2026-12-24T01:58:00Z", lastResult: "failed", activitiesCompleted: 3, activitiesFailed: 1 },
+    { userId: "user-06", displayName: "成员06", role: "财务审核", moduleId: "module_a", moduleName: "模块 A", status: "waiting", sessionOnline: false, nextDueAt: due, activitiesCompleted: 2 },
   ];
   const modulesSummary = [
     { moduleId: "module_a", moduleName: "模块 A", concurrency: 2, online: 2, executing: 1, waiting: 1 },
@@ -723,11 +723,11 @@ test("resident running panel shows module concurrency summary, module column, co
   };
   state.view = "resident"; state.resident = snap; state.page = "workbench";
   let html = rc.renderResidentRunning();
-  for (const text of ["常驻活跃运行中。", "模块并发合计", "在线账号", "全局在线槽", "累计活动", "模块并发摘要", "模块 A", "模块 B", "模块 C", "模块 D", "在线 2 / 2", "在线 1 / 2", "执行中", "1 / 2", "名额余 1", "名额空闲 1", "恢复账号", "06 分 12 秒后", "每批按各模块并发 N 各取 N 个账号", "已运行", "账号池轮完一整遍后自动结束", "下一批倒计时"]) assert.ok(html.includes(text), text);
+  for (const text of ["常驻活跃运行中。", "模块并发合计", "在线账号", "全局在线槽", "累计活动", "模块并发摘要", "模块 A", "模块 B", "模块 C", "模块 D", "在线 2 / 2", "在线 1 / 2", "执行中", "1 / 2", "名额余 1", "名额空闲 1", "恢复账号", "06 分 12 秒后", "每批按各模块并发 N 各取 N 个账号", "已运行", "账号池轮完一整遍后自动结束", "下一批倒计时", "同时限制登录账号与执行宏", "仅本批选中账号登录并执行，任务完成后保留至下一批开始前退出登录"]) assert.ok(html.includes(text), text);
   assert.match(html, /7<\/strong><span>\/ 64<\/span>/);
-  assert.match(html, /4<\/strong><span>\/ 6 人<\/span>/);
+  assert.match(html, /3<\/strong><span>\/ 6 人<\/span>/);
   assert.match(html, /原设置 15 · 停止常驻后恢复/);
-  assert.match(html, /此刻执行中 3 · 仅限同时执行宏的账号/);
+  assert.match(html, /此刻执行中 3 · 同时限制登录账号与执行宏/);
   assert.match(html, /合计 7 \/ 64/);
   assert.match(html, /data-action="rc-resident-resume-account" data-value="user-03"/);
   assert.match(html, /data-action="rc-resident-resume-account" data-value="user-05"/);
@@ -735,7 +735,7 @@ test("resident running panel shows module concurrency summary, module column, co
   assert.match(html, /今天 10:00<\/span>|今天 10:00 /);
   assert.match(html, /<span>模块<\/span>/);
   assert.match(html, /模块 A<\/span><\/div><div class="resident-status-cell">/);
-  assert.match(html, /其他|其余 4 个按批次轮转|其余 4 个继续/);
+  assert.match(html, /2 个需处理 · 其余按批次登录/);
   assert.match(html, /data-action="rc-resident-pause"/);
   assert.match(html, /data-action="rc-resident-stop"/);
 
@@ -745,7 +745,7 @@ test("resident running panel shows module concurrency summary, module column, co
   html = rc.renderResidentRunning();
   assert.match(html, /模块并发摘要/);
   assert.match(html, /合计 7 \/ 64/);
-  assert.match(html, /在线 2 \/ 2/);
+  assert.match(html, /在线 1 \/ 2/);
   assert.match(html, /模块 A/);
   state.resident = snap;
 
@@ -758,14 +758,14 @@ test("resident running panel shows module concurrency summary, module column, co
   assert.match(sidebar, /7 \/ 64/);
   assert.match(sidebar, /全局在线槽/);
   assert.match(sidebar, /自动匹配/);
-  assert.match(sidebar, /两者分别校验/);
+  assert.match(sidebar, /模块并发 N 同时限制同时登录的账号与同时执行的宏/);
   assert.equal(/data-action="rc-open-concurrency"/.test(sidebar), false);
 
   state.residentConfirm = { payload: { accountSource: "daily-sample", modules: [{ moduleId: "module_a", concurrency: 3, macroIds: ["a", "b"] }, { moduleId: "module_b", concurrency: 2, macroIds: ["a", "b"] }, { moduleId: "module_c", concurrency: 2, macroIds: ["a", "b"] }, { moduleId: "module_d", concurrency: 2, macroIds: ["a", "b"] }] }, count: 32, macroCount: 50, source: "daily-sample" };
   let confirm = rc.renderResidentConfirmModal();
   assert.match(confirm, /确认让 32 个账号开始常驻活跃？/);
   assert.match(confirm, /模块并发/);
-  assert.match(confirm, /并发合计 9 \/ 64（仅限制同时执行宏的账号）/);
+  assert.match(confirm, /并发合计 9 \/ 64（同时限制同时登录的账号与执行的宏）/);
   assert.match(confirm, /自动匹配为 ≥32 且 ≤64（本次 32）/);
   assert.match(confirm, /30±6 分钟/);
   assert.match(confirm, /24–36 分钟/);
@@ -777,7 +777,7 @@ test("resident running panel shows module concurrency summary, module column, co
   const resume = rc.renderResidentResumeConfirm();
   assert.match(resume, /恢复账号「成员03」？/);
   assert.match(resume, /模块 C（模块归属不变）/);
-  assert.match(resume, /重新登录后保持在线，回到原所属模块的批次轮转/);
+  assert.match(resume, /恢复后等待后续批次轮转；批次选中时重新登录并执行/);
   assert.match(resume, /已轮过的账号不影响任务结束进度/);
   assert.match(resume, /data-action="rc-cancel-resume-account" data-autofocus/);
 });
@@ -786,7 +786,7 @@ test("resident custom drawer shares accounts across modules, expands picker and 
   const { rc, state, toasts } = createHarness();
   await rc.openCardConfigDrawer("resident");
   let html = rc.renderCardConfigDrawer();
-  for (const text of ["配置常驻模块", "沿用日常样本", "自定义分配", "自定义分配账号 · 15 人", "同一账号可跨模块", "按模块配置并发与宏", "账号池 15 / 64 人", "在线账号与全局槽", "自动匹配", "全局在线槽 ≥15", "原设置 15，停止常驻后恢复", "30±6 分钟"]) assert.ok(html.includes(text), text);
+  for (const text of ["配置常驻模块", "沿用日常样本", "自定义分配", "自定义分配账号 · 15 人", "同一账号可跨模块", "按模块配置并发与宏", "账号池 15 / 64 人", "账号池与全局槽", "自动匹配", "全局在线槽 ≥15", "原设置 15，停止常驻后恢复", "30±6 分钟"]) assert.ok(html.includes(text), text);
   assert.match(html, /data-action="cfg-open-module-accounts" data-value="module_a"/);
   assert.match(html, /<span>账号人数<\/span>/);
   assert.match(html, /data-module-account-count="module_a"/);
@@ -953,7 +953,7 @@ test("cards expose clickable account/concurrency stats, all three render full-wi
   }
   assert.match(parts[1], /class="scn-stat-value scn-stat-link" data-action="rc-open-config" data-value="daily" aria-label="调整日常只读活跃账号人数（当前 32 人）"/);
   assert.match(parts[1], /class="scn-stat-value scn-stat-link" data-action="rc-open-config" data-value="daily" aria-label="调整日常只读活跃模块并发（当前 9 \/ 64）"/);
-  assert.match(parts[2], /class="scn-stat-value scn-stat-link" data-action="rc-open-config" data-value="resident" aria-label="调整常驻活跃在线账号（当前 15 人）"/);
+  assert.match(parts[2], /class="scn-stat-value scn-stat-link" data-action="rc-open-config" data-value="resident" aria-label="调整常驻活跃账号池（当前 15 人）"/);
   assert.match(parts[2], /class="scn-stat-value scn-stat-link" data-action="rc-open-config" data-value="resident" aria-label="调整常驻活跃模块并发（当前 8 \/ 64）"/);
   assert.equal((html.match(/scn-module-list|module-chip/g) || []).length, 0, "overview cards no longer render text module breakdown");
   assert.match(html, /class="module-strip-main module-strip-link" data-action="rc-open-config" data-value="daily" aria-label="调整日常只读活跃账号人数与模块并发（当前 32 人，并发合计 9 \/ 64）"/);

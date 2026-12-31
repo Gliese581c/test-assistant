@@ -41,12 +41,29 @@ class ObservedWorker(SimFakeWorker):
         self.macro_delay = 0.0
         self.url_probe_value: str | None = None
         self.url_probe_calls = 0
+        self.open_sessions = 0
+        self.peak_sessions = 0
+        self.session_open_calls = 0
+        self.session_close_calls = 0
 
     def call(self, method: str, params: dict | None = None, *, timeout=None):
         params = params or {}
         code = str(params.get("code") or "")
         if method == "session.close" and self.close_delay > 0:
             time.sleep(self.close_delay)
+        if method == "session.open":
+            result = super().call(method, params, timeout=timeout)
+            with self.obs_lock:
+                self.session_open_calls += 1
+                self.open_sessions += 1
+                self.peak_sessions = max(self.peak_sessions, self.open_sessions)
+            return result
+        if method == "session.close":
+            result = super().call(method, params, timeout=timeout)
+            with self.obs_lock:
+                self.session_close_calls += 1
+                self.open_sessions = max(0, self.open_sessions - 1)
+            return result
         if method == "repl.eval" and "browser.fill(" in code:
             session_id = params.get("sessionId")
             with self.obs_lock:

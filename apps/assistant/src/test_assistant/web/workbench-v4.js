@@ -699,7 +699,7 @@
       foot = '<div class="divider"></div>' +
         '<div class="slot-line"><span>模块并发合计</span><span class="mono strong">' + esc(String(confTotal)) + ' / 64</span></div>' +
         '<div class="slot-line"><span>全局在线槽</span><span class="slot-config-value"><span class="mono strong">' + esc(String(currentMax)) + '</span><span class="slot-suffix">· 自动匹配</span></span></div>' +
-        '<div class="scope-note soft">模块并发只限制同时执行宏的账号；全局在线槽保证全部常驻账号在线，两者分别校验。</div>' +
+        '<div class="scope-note soft">模块并发 N 同时限制同时登录的账号与同时执行的宏；账号仅在自己批次内登录在线，任务完成后保留至下一批开始前退出登录。</div>' +
         '<button type="button" class="sidebar-link link-button sidebar-diagnostics-link" data-action="rc-open-diagnostics">系统日志与诊断 ›</button>';
     } else {
       const slotButton = '<button type="button" class="slot-line slot-config-trigger" data-action="rc-open-concurrency" aria-label="配置并发槽，当前 ' + esc(String(maxSlots)) + '">' +
@@ -773,13 +773,13 @@
       title = "常驻活跃"; topClass = "scn-resident";
       tag = chip("常驻", "green");
       profilesText = "30±6 分钟 · 只读";
-      desc = "账号保持在线待命；每批开始间隔 30±6 分钟，各模块每次各取 N 个账号执行 1 个所属模块只读宏；账号池轮完一遍自动结束。";
+      desc = "账号按批次登录执行；每批开始间隔 30±6 分钟，各模块每次各取 N 个账号执行 1 个所属模块只读宏；任务完成后在线至下一批开始前退出登录；账号池轮完一遍自动结束。";
       mFull = totals.moduleCount ? totals.moduleCount + " 个模块 · " + totals.macroCount + " 个已校准" : "未选择";
       mCompact = totals.moduleCount ? totals.moduleCount + " 个 · " + totals.macroCount + " 已校准" : "未选择";
       if (unconfigured) { aFull = "未选择"; aCompact = "未选择"; }
       else if (cfg && cfg.accountSource === "daily-sample") { aFull = "沿用日常样本 · " + totals.accounts + " 人"; aCompact = "沿用日常 · " + totals.accounts + " 人"; }
       else { aFull = "自定义分配 · " + totals.accounts + " 人"; aCompact = "自定义 · " + totals.accounts + " 人"; }
-      stats = statItem("功能模块", unconfigured ? "—" : totals.moduleCount + " 个") + statLink("在线账号", unconfigured ? "—" : totals.accounts + " 人", "resident", "调整常驻活跃在线账号（当前 " + totals.accounts + " 人）") + statLink("模块并发合计", unconfigured ? "—" : totals.concurrency + " / " + limits.maxConcurrencyTotal, "resident", "调整常驻活跃模块并发（当前 " + totals.concurrency + " / " + limits.maxConcurrencyTotal + "）");
+      stats = statItem("功能模块", unconfigured ? "—" : totals.moduleCount + " 个") + statLink("账号池", unconfigured ? "—" : totals.accounts + " 人", "resident", "调整常驻活跃账号池（当前 " + totals.accounts + " 人）") + statLink("模块并发合计", unconfigured ? "—" : totals.concurrency + " / " + limits.maxConcurrencyTotal, "resident", "调整常驻活跃模块并发（当前 " + totals.concurrency + " / " + limits.maxConcurrencyTotal + "）");
       lowerExtra = unconfigured ? "" : sparkBarsV4("resident");
       disabled = eligible <= 0 || !moduleDefs().length;
       settingsDisabled = !moduleDefs().length;
@@ -888,11 +888,11 @@
     const totals = moduleTotals(cfg, "resident");
     const isSample = cfg.accountSource === "daily-sample";
     const configured = totals.accounts > 0;
-    const left = '<div class="count-group module-strip-summary"><div class="strip-title-row"><span class="strip-title">模块与并发</span>' + chip(configured ? totals.moduleCount + " 个功能模块" : "未配置", configured ? "green" : "neutral") + '</div><button type="button" class="module-strip-main module-strip-link" data-action="rc-open-config" data-value="resident" aria-label="调整常驻活跃账号人数与模块并发（当前 ' + fmtCount(totals.accounts) + ' 人，并发合计 ' + totals.concurrency + ' / ' + maxConcurrencyFor() + '）">' + (configured ? fmtCount(totals.accounts) + ' 人 · 并发合计 ' + totals.concurrency + ' / ' + maxConcurrencyFor() : "尚未选择模块、宏与账号") + '<span class="module-strip-edit">调整 ›</span></button><div class="tiny soft muted">同模块同时最多 N 个在跑，其余在线等待。</div></div>';
+    const left = '<div class="count-group module-strip-summary"><div class="strip-title-row"><span class="strip-title">模块与并发</span>' + chip(configured ? totals.moduleCount + " 个功能模块" : "未配置", configured ? "green" : "neutral") + '</div><button type="button" class="module-strip-main module-strip-link" data-action="rc-open-config" data-value="resident" aria-label="调整常驻活跃账号人数与模块并发（当前 ' + fmtCount(totals.accounts) + ' 人，并发合计 ' + totals.concurrency + ' / ' + maxConcurrencyFor() + '）">' + (configured ? fmtCount(totals.accounts) + ' 人 · 并发合计 ' + totals.concurrency + ' / ' + maxConcurrencyFor() : "尚未选择模块、宏与账号") + '<span class="module-strip-edit">调整 ›</span></button><div class="tiny soft muted">同模块同时最多 N 个账号登录并执行，其余等待下一批。</div></div>';
     return '<div class="control-strip resident-control-strip">' + left +
       '<div class="control-divider"></div>' +
       '<div class="intensity-group resident-macro-group"><div class="strip-title-row"><span class="strip-title">活动节奏</span>' + chip("已校准", "green") + '</div><div class="control-title">每批间隔 30±6 分钟随机轮转</div><div class="tiny soft">每模块各取 N 个账号 · 账号池轮完一遍自动结束 · 连续两次不重复同一宏</div></div>' +
-      '<div class="control-info"><div class="control-title">在线槽自动匹配</div><div class="tiny soft">启动时全局在线槽自动匹配为 ≥ 在线账号数 且 ≤64，停止后恢复当前设置（' + esc(String(maxSlotsNow)) + '）；模块并发 N 只限制同时执行宏的账号，与在线槽分别校验。</div></div>' +
+      '<div class="control-info"><div class="control-title">在线槽自动匹配</div><div class="tiny soft">启动时全局在线槽自动匹配为 ≥ 账号池人数 且 ≤64，停止后恢复当前设置（' + esc(String(maxSlotsNow)) + '）；模块并发 N 同时限制同时登录的账号与同时执行的宏；账号仅在批次内登录，任务完成后在线至下一批开始前退出登录。</div></div>' +
       '<button type="button" class="secondary-btn small-btn" data-action="rc-open-config" data-value="resident">模块设置 ›</button>' +
     '</div>';
   }
@@ -946,7 +946,7 @@
     const problem = cfgProblem(cfg, "resident");
     const unavailable = !ready ? (eligibleAccountCount() <= 0 ? "没有可用账号" : (problem || "请检查业务宏与账号池配置")) : "";
     return '<div class="action-bar resident-action-bar"><div class="action-info"><div class="action-title-row"><span class="action-title">常驻活跃</span>' + chip((count || 0) + " 个账号", "blue") + chip(sourceLabel, "blue") + chip("只读", "green") + '</div>' +
-      '<div class="action-line">账号保持在线待命；每批开始间隔 30±6 分钟，各模块每次各取 N 个账号执行 1 个所属模块只读宏；账号池轮完一遍自动结束。</div>' +
+      '<div class="action-line">账号按批次登录执行：仅本批选中账号登录，任务完成后保持在线至下一批开始前退出登录；每批开始间隔 30±6 分钟，各模块每次各取 N 个账号执行 1 个所属模块只读宏；账号池轮完一遍自动结束。</div>' +
       '<div class="action-line ' + (count > 15 ? "amber-text" : "accent") + '">' + esc(warn) + '</div>' +
       (unavailable ? '<div class="action-line warning">' + esc(unavailable) + '</div>' : '') +
       '</div><div class="btn-col"><button type="button" class="primary-btn big" data-action="rc-start-resident" aria-busy="' + (state.busy ? "true" : "false") + '"' + (!ready ? " disabled" : "") + '>' + (state.busy ? "正在启动…" : "▶ 开始常驻活跃") + '</button><span class="tiny soft kbd-hint">关闭应用即停止 · 不后台常驻</span></div></div>' +
@@ -1791,7 +1791,7 @@
     const defs = moduleDefs(); const limits = moduleLimits();
     let totalCal = 0; let revTotal = 0; const parts = [];
     defs.forEach((def) => { totalCal += moduleMacroIds(def, "resident").length; const ids = moduleReviewMacroIds(def, "resident"); if (ids.length) { revTotal += ids.length; parts.push(def.name + " " + ids.join("、")); } });
-    return '<div class="cfg-notes"><div class="cfg-note-line">' + dot("blue") + '<span>常驻按批次运行：每批开始时各模块各取 N 个账号（合计即批次账号数），批次开始间隔 30±6 分钟（24–36 分钟）；同一账号可加入多个模块，同批可依次执行各模块的 1 个已校准宏；账号池轮完一整遍后任务自动结束，未被本批选中的账号保持在线待命。账号人数可用 −/＋ 从可模拟账号池按顺序补齐或点“指定账号 ›”手工精确选择（支持搜索、上传 Excel 或粘贴名单）；0 人表示该模块不启用，账号池按去重人数 ≤' + limits.maxAccounts + '。</span></div>' + (totalCal ? '<div class="cfg-note-line amber">' + dot("amber") + '<span>常驻仅用已校准 G0/P0/P1 共 ' + totalCal + ' 个；' + (revTotal ? '其中待复核 ' + revTotal + ' 个（' + esc(parts.join("；")) + '）暂按建议归属计入各模块，': "") + '其余 ' + (totalCal - revTotal) + ' 个已确认。</span></div>' : "") + '</div>';
+    return '<div class="cfg-notes"><div class="cfg-note-line">' + dot("blue") + '<span>常驻按批次运行：每批开始时各模块各取 N 个账号（合计即批次账号数），批次开始间隔 30±6 分钟（24–36 分钟）；同一账号可加入多个模块，同批可依次执行各模块的 1 个已校准宏；账号池轮完一整遍后任务自动结束；未被本批选中的账号不登录，上一批账号在下一批开始前退出登录。账号人数可用 −/＋ 从可模拟账号池按顺序补齐或点“指定账号 ›”手工精确选择（支持搜索、上传 Excel 或粘贴名单）；0 人表示该模块不启用，账号池按去重人数 ≤' + limits.maxAccounts + '。</span></div>' + (totalCal ? '<div class="cfg-note-line amber">' + dot("amber") + '<span>常驻仅用已校准 G0/P0/P1 共 ' + totalCal + ' 个；' + (revTotal ? '其中待复核 ' + revTotal + ' 个（' + esc(parts.join("；")) + '）暂按建议归属计入各模块，': "") + '其余 ' + (totalCal - revTotal) + ' 个已确认。</span></div>' : "") + '</div>';
   }
   function renderProfileNoteHtml() {
     return '<div class="cfg-profile-note">' + dot("blue") + '<div><div class="cfg-profile-note-title">画像 · 开始只读模拟时随机分配</div><div class="tiny soft">本次参与账号随机分配到五类画像；一次运行内固定，不写回账号清单。</div></div></div>';
@@ -1810,7 +1810,7 @@
     if (card === "daily") {
       return '<div class="cfg-summary-grid single"><div class="cfg-summary-box"><div class="cfg-summary-head"><span class="cfg-section-title">模块并发合计</span>' + chip(over ? "超过 " + limits.maxConcurrencyTotal : "未超过 " + limits.maxConcurrencyTotal, over ? "red" : "green") + '<span class="cfg-summary-value"><strong>' + concurrency + '</strong> / ' + limits.maxConcurrencyTotal + '</span></div>' + meter + '<div class="tiny soft">各模块 N 相加不得超过 ' + limits.maxConcurrencyTotal + '；账号可多于并发 N，超出部分在同一模块内排队等待。</div></div><div class="cfg-sample-note">' + dot("blue") + '<div><div class="cfg-sample-title">日常样本可沿用 <span class="chip green">应用后生效</span></div><div class="tiny soft">应用后，以上各模块账号及归属将成为“最近日常样本”；常驻沿用时会锁定账号与模块，仍可调整并发与宏范围。</div></div></div></div>';
     }
-    return '<div class="cfg-summary-grid"><div class="cfg-summary-box"><div class="cfg-summary-head"><span class="cfg-section-title">模块并发合计</span><span class="cfg-summary-value"><strong>' + concurrency + '</strong> / ' + limits.maxConcurrencyTotal + '</span></div>' + meter + '<div class="tiny soft">仅限制同一时刻执行宏的账号数；账号人数可多于 N，其余保持在线等待。</div></div><div class="cfg-summary-box"><div class="cfg-summary-head"><span class="cfg-section-title">在线账号与全局槽</span>' + chip("自动匹配", "green") + '</div><div class="cfg-auto-slots"><strong>' + accounts + '</strong> 人在线 <span class="arrow">→</span> 全局在线槽 ≥' + autoSlots + '</div><div class="tiny soft">启动时自动匹配（≤64），不要求等于模块并发合计；原设置 ' + currentMax + '，停止常驻后恢复。</div></div></div>';
+    return '<div class="cfg-summary-grid"><div class="cfg-summary-box"><div class="cfg-summary-head"><span class="cfg-section-title">模块并发合计</span><span class="cfg-summary-value"><strong>' + concurrency + '</strong> / ' + limits.maxConcurrencyTotal + '</span></div>' + meter + '<div class="tiny soft">同时限制同一时刻登录的账号数与执行宏的账号数；每批仅登录本批选中的账号，任务完成后在线至下一批开始前退出登录。</div></div><div class="cfg-summary-box"><div class="cfg-summary-head"><span class="cfg-section-title">账号池与全局槽</span>' + chip("自动匹配", "green") + '</div><div class="cfg-auto-slots"><strong>' + accounts + '</strong> 人账号池 <span class="arrow">→</span> 全局在线槽 ≥' + autoSlots + '</div><div class="tiny soft">启动时自动匹配（≤64），不要求等于模块并发合计；原设置 ' + currentMax + '，停止常驻后恢复。</div></div></div>';
   }
   function renderWriteDrawer(ui) {
     const draft = ui.draft; const max = maxAccountsFor("write"); const problem = cfgProblem(draft, "write");
@@ -2557,6 +2557,11 @@
   window.__rcSetResidentConfirmRenderer = function (fn) { renderResidentConfirmModal = fn; };
 
   // ---- Resident-active running panel ------------------------------------
+  function residentAccountOnline(account) {
+    if (!account) return false;
+    if (typeof account.sessionOnline === "boolean") return account.sessionOnline;
+    return ["active", "running"].includes(account.status);
+  }
   function residentRunSourceLabel(source) {
     return source === "daily-sample" ? "沿用日常样本" : "自定义分配";
   }
@@ -2611,8 +2616,8 @@
       let concurrency = 0;
       if (Number.isFinite(Number(cfgM.concurrency))) concurrency = Number(cfgM.concurrency);
       else if (topM && Number.isFinite(Number(topM.concurrency))) concurrency = Number(topM.concurrency);
-      const computedOnline = list.filter((a) => !["needs_attention", "stopped", "failed", "skipped"].includes(a.status)).length;
-      const computedExecuting = list.filter((a) => a.executing === true || ["active", "running"].includes(a.status)).length;
+      const computedOnline = list.filter(residentAccountOnline).length;
+      const computedExecuting = list.filter((a) => typeof a.executing === "boolean" ? a.executing : ["active", "running"].includes(a.status)).length;
       const online = topM && Number.isFinite(Number(topM.online)) ? Number(topM.online) : computedOnline;
       const executing = topM && Number.isFinite(Number(topM.executing)) ? Number(topM.executing) : computedExecuting;
       const waiting = topM && Number.isFinite(Number(topM.waiting)) ? Number(topM.waiting) : Math.max(0, online - executing);
@@ -2635,8 +2640,7 @@
     const accounts = Array.isArray(snap.accounts) ? snap.accounts : [];
     const count = accounts.length || Number(run.poolSize || 0);
     const needsCount = accounts.filter((a) => a.status === "needs_attention").length;
-    const offlineCount = accounts.filter((a) => ["needs_attention", "stopped", "failed", "skipped"].includes(a.status)).length;
-    const onlineCount = accounts.length ? Math.max(0, accounts.length - offlineCount) : Number(run.onlineAccounts ?? count);
+    const onlineCount = accounts.length ? accounts.filter(residentAccountOnline).length : Number(run.onlineAccounts ?? 0);
     const completedTotal = accounts.reduce((sum, a) => sum + Number(a.activitiesCompleted || 0), 0);
     const failedTotal = accounts.reduce((sum, a) => sum + Number(a.activitiesFailed || 0), 0);
     const totalActivities = completedTotal + failedTotal;
@@ -2653,8 +2657,8 @@
     const buttons = '<button type="button" class="secondary-btn small-btn" data-action="' + (running ? "rc-resident-pause" : "rc-resident-resume") + '"' + (state.busy || !["running", "paused"].includes(run.status) ? " disabled" : "") + '>' + (running ? "暂停常驻" : "继续常驻") + '</button>' +
       '<button type="button" class="danger-btn small-btn" data-action="rc-resident-stop"' + (state.busy ? " disabled" : "") + '>停止常驻</button>';
     const kpis = '<div class="resident-kpis">' +
-      '<div class="resident-kpi"><div class="resident-kpi-label">模块并发合计</div><div class="resident-kpi-value"><strong>' + fmtCount(concurrencyTotal) + '</strong><span>/ ' + maxConc + '</span></div><div class="resident-kpi-sub">此刻执行中 ' + fmtCount(executingTotal) + ' · 仅限同时执行宏的账号</div></div>' +
-      '<div class="resident-kpi"><div class="resident-kpi-label">在线账号</div><div class="resident-kpi-value"><strong>' + fmtCount(onlineCount) + '</strong><span>/ ' + fmtCount(count) + ' 人</span></div><div class="resident-kpi-sub">' + (needsCount > 0 ? fmtCount(needsCount) + " 个需处理 · 其余 " + fmtCount(Math.max(0, count - needsCount)) + " 个保持在线" : "全部 " + fmtCount(count) + " 个账号保持在线") + '</div></div>' +
+      '<div class="resident-kpi"><div class="resident-kpi-label">模块并发合计</div><div class="resident-kpi-value"><strong>' + fmtCount(concurrencyTotal) + '</strong><span>/ ' + maxConc + '</span></div><div class="resident-kpi-sub">此刻执行中 ' + fmtCount(executingTotal) + ' · 同时限制登录账号与执行宏</div></div>' +
+      '<div class="resident-kpi"><div class="resident-kpi-label">在线账号</div><div class="resident-kpi-value"><strong>' + fmtCount(onlineCount) + '</strong><span>/ ' + fmtCount(count) + ' 人</span></div><div class="resident-kpi-sub">' + (needsCount > 0 ? fmtCount(needsCount) + " 个需处理 · 其余按批次登录" : "仅本批账号登录 · 任务完成后保留至下一批开始前退出登录") + '</div></div>' +
       '<div class="resident-kpi"><div class="resident-kpi-label">全局在线槽</div><div class="resident-kpi-value green"><strong>' + fmtCount(currentMax) + '</strong><span>个 · 已自动匹配</span></div><div class="resident-kpi-sub">原设置 ' + fmtCount(originalMax) + ' · 停止常驻后恢复</div></div>' +
       '<div class="resident-kpi"><div class="resident-kpi-label">累计活动</div><div class="resident-kpi-value"><strong>' + fmtCount(totalActivities) + '</strong><span>次</span></div><div class="resident-kpi-sub">' + (failedTotal > 0 ? "失败 " + fmtCount(failedTotal) + " 次 · " : "") + (run.lastActivityAt ? "最近一次 " + esc(formatWhen(run.lastActivityAt)) : "尚无活动") + ' · 每批间隔 30±6 分钟</div></div>' +
     '</div>';
@@ -2664,7 +2668,7 @@
       const pct = m.concurrency > 0 ? Math.max(0, Math.min(100, Math.round(m.executing / m.concurrency * 100))) : 0;
       return '<div class="resident-module-card"><div class="resident-module-head">' + dot("green") + '<span class="resident-module-name">' + esc(m.moduleName) + '</span><span class="resident-module-online">在线 ' + fmtCount(m.online) + ' / ' + fmtCount(m.total) + '</span></div><div class="resident-module-exec"><span>执行中</span><strong class="mono">' + fmtCount(m.executing) + ' / ' + fmtCount(m.concurrency) + '</strong><span class="resident-module-quota">· ' + esc(quotaText) + '</span></div><div class="resident-module-track"><div class="resident-module-fill" style="width:' + pct + '%"></div></div></div>';
     }).join("");
-    const moduleSummary = mods.length ? '<section class="resident-module-summary" aria-label="模块并发摘要"><div class="resident-module-summary-head"><div class="resident-module-summary-title"><span>模块并发摘要</span>' + chip("合计 " + fmtCount(concurrencyTotal) + " / " + maxConc, "green") + '</div><div class="resident-module-summary-note">N 为同一模块每批选取的账号数，也是同时执行宏的上限；全部账号保持在线，未被本批选中的账号在线待命。</div></div><div class="resident-module-grid">' + moduleCards + '</div></section>' : "";
+    const moduleSummary = mods.length ? '<section class="resident-module-summary" aria-label="模块并发摘要"><div class="resident-module-summary-head"><div class="resident-module-summary-title"><span>模块并发摘要</span>' + chip("合计 " + fmtCount(concurrencyTotal) + " / " + maxConc, "green") + '</div><div class="resident-module-summary-note">N 为同一模块每批选取的账号数，同时限制该模块同时登录的账号数与同时执行的宏；仅本批选中账号登录并执行，任务完成后保留至下一批开始前退出登录。</div></div><div class="resident-module-grid">' + moduleCards + '</div></section>' : "";
     const rows = accounts.map((account) => {
       const name = account.displayName || account.userId || "未知账号";
       const initial = Array.from(String(name))[0] || "?";
@@ -2693,12 +2697,12 @@
       '<div class="resident-panel-head"><div class="resident-panel-title"><span>常驻账号</span>' + chip(fmtCount(count) + " 个账号", "neutral") + chip(sourceLabel, "blue") + '</div><div class="resident-panel-note">' + (needsCount > 0 ? '<span class="red-text">' + fmtCount(needsCount) + ' 个账号需处理</span><span class="soft"> · 其余 ' + fmtCount(Math.max(0, count - needsCount)) + ' 个按批次轮转；恢复后重新登录并回到所属模块轮转</span>' : '<span class="soft">批次按各模块并发 N 轮转 · 点击操作列可恢复需处理账号</span>') + '</div></div>' +
       '<div class="resident-table-wrap"><div class="resident-table-head"><span>账号</span><span>模块</span><span>状态</span><span>下一批倒计时</span><span>最近活动</span><span>累计</span><span>操作</span></div>' +
       '<div class="resident-accounts-list">' + (rows || '<div class="empty-note">该常驻任务暂无账号记录。</div>') + '</div></div>' +
-      '<div class="resident-panel-foot"><span>每批按各模块并发 N 各取 N 个账号（合计为批次账号数）；批次开始间隔 30±6 分钟；账号池轮完一整遍后自动结束；瞬时失败只记该轮，需处理账号不自动重试挑战。</span><a class="text-link" href="/audit">完整活动时间线见运行审计 ›</a></div>' +
+      '<div class="resident-panel-foot"><span>每批按各模块并发 N 各取 N 个账号（合计为批次账号数）；仅本批账号登录并执行，任务完成后在线至下一批开始前退出登录；批次开始间隔 30±6 分钟；账号池轮完一整遍后自动结束；瞬时失败只记该轮，需处理账号不自动重试挑战。</span><a class="text-link" href="/audit">完整活动时间线见运行审计 ›</a></div>' +
     '</section>';
-    const intro = '<div class="resident-run-head"><div class="resident-run-left"><div class="eyebrow">' + dot("blue") + '<span>轨迹模拟 / 常驻活跃</span></div><div class="resident-title-row"><h1>' + (running ? "常驻活跃运行中。" : paused ? "常驻活跃已暂停。" : "常驻活跃。") + '</h1>' + chip(fmtCount(count) + " 个账号", "blue") + chip(sourceLabel, "blue") + chip("只读", "green") + '</div><p class="resident-run-sub">账号保持在线待命；每批开始间隔 30±6 分钟，各模块每次各取 N 个账号执行 1 个所属模块只读宏；账号池轮完一整遍后自动结束。</p></div>' +
+    const intro = '<div class="resident-run-head"><div class="resident-run-left"><div class="eyebrow">' + dot("blue") + '<span>轨迹模拟 / 常驻活跃</span></div><div class="resident-title-row"><h1>' + (running ? "常驻活跃运行中。" : paused ? "常驻活跃已暂停。" : "常驻活跃。") + '</h1>' + chip(fmtCount(count) + " 个账号", "blue") + chip(sourceLabel, "blue") + chip("只读", "green") + '</div><p class="resident-run-sub">每批开始间隔 30±6 分钟，各模块每次各取 N 个账号；仅本批选中账号登录并执行，任务完成后在线至下一批开始前退出登录；并发 N 同时限制登录账号与执行宏；账号池轮完一整遍后自动结束。</p></div>' +
       '<div class="resident-run-right"><div class="resident-run-actions">' + buttons + '</div><div class="resident-run-meta"><span>已运行 ' + esc(elapsed) + ' · ' + fmtCount(totalActivities) + ' 次活动 · </span><a class="text-link" href="/audit">查看运行审计 ›</a></div></div></div>';
     return '<div class="resident-run-v4">' + intro + kpis + moduleSummary + panel +
-      '<div class="safety-line"><div class="safety-items">' + safeItemHtml("green", "常驻与一次性日常互斥") + safeItemHtml("green", "暂停保留在线槽与会话") + safeItemHtml("green", "停止关闭常驻会话并恢复原全局槽设置") + safeItemHtml("green", "验证码 / 登录失败只暂停该账号") + '</div><span class="tiny soft">应用关闭即停止 · 不后台常驻</span></div></div>';
+      '<div class="safety-line"><div class="safety-items">' + safeItemHtml("green", "常驻与一次性日常互斥") + safeItemHtml("green", "暂停保留上一批在线会话") + safeItemHtml("green", "停止关闭常驻会话并恢复原全局槽设置") + safeItemHtml("green", "验证码 / 登录失败只暂停该账号") + '</div><span class="tiny soft">应用关闭即停止 · 不后台常驻</span></div></div>';
   }
   window.renderResidentRunning = renderResidentRunning;
 
@@ -2710,14 +2714,14 @@
     const autoSlots = Math.min(64, Math.max(currentMax, Number(req.count || 0)));
     const rows = [
       ["常驻账号池", req.count + " 个账号 · " + sourceLabel + (req.payload && req.payload.accountSource === "daily-sample" ? "（账号与模块已锁定）" : "")],
-      ["模块并发", (req.payload && req.payload.modules ? req.payload.modules.length : 0) + " 个模块 · 并发合计 " + (req.payload && req.payload.modules ? req.payload.modules.reduce((sum, m) => sum + Number(m.concurrency || 0), 0) : 0) + " / " + moduleLimits().maxConcurrencyTotal + "（仅限制同时执行宏的账号）"],
+      ["模块并发", (req.payload && req.payload.modules ? req.payload.modules.length : 0) + " 个模块 · 并发合计 " + (req.payload && req.payload.modules ? req.payload.modules.reduce((sum, m) => sum + Number(m.concurrency || 0), 0) : 0) + " / " + moduleLimits().maxConcurrencyTotal + "（同时限制同时登录的账号与执行的宏）"],
       ["全局在线槽", "当前 " + currentMax + "，启动常驻时自动匹配为 ≥" + req.count + " 且 ≤64（本次 " + autoSlots + "），停止后恢复原设置"],
       ["活动宏", req.macroCount + " 个已校准只读宏（仅 G0/P0/P1，各模块至少 2 个）"],
-      ["运行节奏", "每批各模块各取 N 个账号；批次开始间隔 30±6 分钟（24–36 分钟）；首批登录就绪后 0–60 秒错峰；账号池轮完一整遍后自动结束"],
+      ["运行节奏", "每批各模块各取 N 个账号；批次开始间隔 30±6 分钟（24–36 分钟）；启动后 0–60 秒错峰开始第 1 批，仅本批账号登录；任务完成后保持在线至下一批开始前退出登录；账号池轮完一整遍后自动结束"],
     ];
     return '<div class="modal-backdrop" data-modal="resident-confirm" role="dialog" aria-modal="true" aria-labelledby="resident-confirm-title">' +
       '<div class="modal-card resident-confirm-card">' +
-        '<div class="resident-confirm-head"><span class="resident-confirm-icon">!</span><div class="resident-confirm-copy"><div class="modal-eyebrow">常驻活跃 · 启动前确认</div><div class="modal-title" id="resident-confirm-title">确认让 ' + fmtCount(req.count) + ' 个账号开始常驻活跃？</div><div class="tiny soft">浏览器会话会保持在线；高并发会占用更多本机内存与目标系统容量。</div></div></div>' +
+        '<div class="resident-confirm-head"><span class="resident-confirm-icon">!</span><div class="resident-confirm-copy"><div class="modal-eyebrow">常驻活跃 · 启动前确认</div><div class="modal-title" id="resident-confirm-title">确认让 ' + fmtCount(req.count) + ' 个账号开始常驻活跃？</div><div class="tiny soft">每个批次仅登录本批选中的账号；并发 N 同时限制登录账号与执行宏，高并发会占用更多本机内存与目标系统容量。</div></div></div>' +
         '<div class="resident-confirm-detail">' + rows.map(([key, value]) => '<div class="write-confirm-row"><span class="write-confirm-key">' + esc(key) + '</span><span class="write-confirm-val">' + esc(value) + '</span></div>').join("") + '</div>' +
         (req.count > 15 ? '<div class="resident-confirm-warn">' + dot("amber") + '<span>账号池大于 15 个：请确认本机资源与目标系统可承受，再开始。</span></div>' : '') +
         '<div class="modal-actions confirm-actions"><button type="button" class="secondary-btn modal-btn" data-action="rc-cancel-resident-confirm" data-autofocus>取消，返回修改</button><button type="button" class="primary-btn modal-btn" data-action="rc-confirm-resident"' + (state.busy ? " disabled" : "") + '>' + (state.busy ? "正在启动…" : "确认开始常驻活跃") + '</button></div>' +
@@ -2729,7 +2733,7 @@
     return '<div class="modal-backdrop" data-modal="resident-resume" role="dialog" aria-modal="true" aria-labelledby="resident-resume-title">' +
       '<div class="modal-card resident-confirm-card">' +
         '<div class="resident-confirm-head"><span class="resident-confirm-icon">!</span><div class="resident-confirm-copy"><div class="modal-eyebrow">常驻活跃 · 恢复账号</div><div class="modal-title" id="resident-resume-title">恢复账号「' + esc(req.displayName) + '」？</div><div class="tiny soft">请确认已处理该账号的登录失效、验证码 / MFA 等人工验证问题。</div></div></div>' +
-        '<div class="resident-confirm-detail"><div class="write-confirm-row"><span class="write-confirm-key">账号</span><span class="write-confirm-val">' + esc(req.displayName) + ' · ' + esc(req.userId) + '</span></div>' + (req.moduleName ? '<div class="write-confirm-row"><span class="write-confirm-key">所属模块</span><span class="write-confirm-val">' + esc(req.moduleName) + '（模块归属不变）</span></div>' : "") + '<div class="write-confirm-row"><span class="write-confirm-key">需处理原因</span><span class="write-confirm-val">' + esc(req.error || "需要人工确认") + '</span></div><div class="write-confirm-row"><span class="write-confirm-key">恢复后</span><span class="write-confirm-val">重新登录后保持在线，回到原所属模块的批次轮转；未被账号池轮过的账号会在后续批次被选中，已轮过的账号不影响任务结束进度。其他账号不受影响。</span></div></div>' +
+        '<div class="resident-confirm-detail"><div class="write-confirm-row"><span class="write-confirm-key">账号</span><span class="write-confirm-val">' + esc(req.displayName) + ' · ' + esc(req.userId) + '</span></div>' + (req.moduleName ? '<div class="write-confirm-row"><span class="write-confirm-key">所属模块</span><span class="write-confirm-val">' + esc(req.moduleName) + '（模块归属不变）</span></div>' : "") + '<div class="write-confirm-row"><span class="write-confirm-key">需处理原因</span><span class="write-confirm-val">' + esc(req.error || "需要人工确认") + '</span></div><div class="write-confirm-row"><span class="write-confirm-key">恢复后</span><span class="write-confirm-val">恢复后等待后续批次轮转；批次选中时重新登录并执行，任务完成后在线至下一批开始前退出登录；未轮过的账号会在后续批次被选中，已轮过的账号不影响任务结束进度。其他账号不受影响。</span></div></div>' +
         '<div class="modal-actions confirm-actions"><button type="button" class="secondary-btn modal-btn" data-action="rc-cancel-resume-account" data-autofocus>取消</button><button type="button" class="primary-btn modal-btn" data-action="rc-confirm-resume-account"' + (state.busy ? " disabled" : "") + '>' + (state.busy ? "正在恢复…" : "确认已处理，恢复账号") + '</button></div>' +
       '</div></div>';
   }
@@ -2853,7 +2857,7 @@
       if (state.catalog && state.catalog.limits && snap.run.currentMaxBrowsers) state.catalog.limits.maxBrowsers = snap.run.currentMaxBrowsers;
       state.focusRequest = snap.run.status === "running" ? '[data-action="rc-resident-pause"]' : "#main-content";
       render(); startResidentPolling();
-      showToast("常驻活跃已启动，" + fmtCount(req.count) + " 个账号浏览器保持在线", "ok");
+      showToast("常驻活跃已启动，" + fmtCount(req.count) + " 个账号将按批次登录执行", "ok");
     } catch (error) {
       state.busy = false; state.residentConfirm = null;
       state.focusRequest = '[data-action="rc-start-resident"]';

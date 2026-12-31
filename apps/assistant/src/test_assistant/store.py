@@ -594,7 +594,7 @@ class Store:
                 for item in accounts:
                     conn.execute(
                         "INSERT INTO resident_accounts(resident_run_id, user_id, role, layer, run_id, status, started_at, module_id, module_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (resident_id, item["userId"], item["role"], item["layer"], item.get("runId"), "starting", ts, item.get("moduleId"), item.get("moduleName")),
+                        (resident_id, item["userId"], item["role"], item["layer"], item.get("runId"), "waiting", ts, item.get("moduleId"), item.get("moduleName")),
                     )
                 conn.commit()
             except Exception:

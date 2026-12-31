@@ -661,7 +661,7 @@ class ResidentService:
                 raise ResidentError("常驻已暂停，请先继续任务后再恢复账号")
             if run_status != "running":
                 raise ResidentError("该常驻任务当前不可恢复账号")
-            if row["status"] in {"active", "starting"}:
+            if row["status"] in {"active", "starting", "waiting"}:
                 return self.snapshot(resident_id)
             assignment = control.module_by_user.get(user_id) or {}
             module_id = assignment.get("moduleId") or row.get("module_id")
@@ -678,19 +678,17 @@ class ResidentService:
             with control.state_lock:
                 control.login_attempts.pop(user_id, None)
                 control.login_stage.pop(user_id, None)
-            with control.condition:
-                # A recovered account must log in again before the next batch can select it.
-                control.unavailable_users.discard(user_id)
-                control.ready_users.discard(user_id)
-                control.condition.notify_all()
             self.store.update_resident_account(
-                resident_id, user_id, status="starting", error=None, next_due_at=None, finished_at=None,
+                resident_id, user_id, status="waiting", error=None,
+                next_due_at=_iso_at(control.next_batch_start) if control.next_batch_start else None, finished_at=None,
             )
             item = {
                 "userId": user_id, "account": self.runner._require_account(user_id), "layer": row["layer"],
                 "runId": row.get("run_id") or self._backing_run_for(resident_id, user_id),
                 "moduleId": module_id, "moduleName": module_name,
             }
+            # Start the replacement worker before making the account planable again, so the coordinator never
+            # reaps a recovered account as dead in the window before its worker thread exists.
             if not self._spawn_worker(resident_id, control, item, control.macros):
                 with control.condition:
                     control.ready_users.discard(user_id)
@@ -698,6 +696,11 @@ class ResidentService:
                     control.condition.notify_all()
                 self._mark_needs_attention(resident_id, user_id, "账号旧任务仍在收尾退出，请稍后重试恢复", close_session=False)
                 raise ResidentError("账号旧任务仍在收尾退出，请稍后重试恢复")
+            with control.condition:
+                # A recovered account waits for the next batch, then logs in on demand and opens a fresh session.
+                control.unavailable_users.discard(user_id)
+                control.ready_users.discard(user_id)
+                control.condition.notify_all()
             return self.snapshot(resident_id)
         if row["status"] == "active":
             return self.snapshot(resident_id)
@@ -767,12 +770,6 @@ class ResidentService:
                         control.unavailable_users.add(item["userId"])
                         control.ready_users.discard(item["userId"])
                         control.condition.notify_all()
-            # A batch may only start after every account worker has finished its initial login attempt.
-            with control.condition:
-                while not control.stop_event.is_set():
-                    if len(control.ready_users) + len(control.unavailable_users) >= len(selected):
-                        break
-                    control.condition.wait(0.2)
             if not control.stop_event.is_set():
                 next_start = time.time() + random.uniform(0.0, float(max(0, self.initial_offset_max_ms))) / 1000.0
                 self._set_next_due_for_accounts(resident_id, control, selected, next_start)
@@ -792,37 +789,51 @@ class ResidentService:
                     if not remaining_uncovered:
                         final_status = "completed"
                         break
-                    with control.condition:
-                        ready_uncovered = [uid for uid in remaining_uncovered if uid in control.ready_users and uid not in control.unavailable_users]
-                    if not ready_uncovered:
-                        with control.condition:
-                            control.condition.wait(0.2)
-                        continue
                     plan = self._plan_batch_tasks(control)
                     if not plan:
                         with control.condition:
                             control.condition.wait(0.2)
                         continue
-                    control.batch_seq += 1
-                    seq = control.batch_seq
+                    # The previous batch's accounts stay logged in until this next batch starts; then release their
+                    # sessions first so simultaneously logged-in users never exceed the batch/concurrency N.
+                    self._release_previous_batch_sessions(resident_id, control, selected)
+                    seq = control.batch_seq + 1
+                    with control.condition:
+                        for uid, tasks in plan.items():
+                            control.assignments[uid] = (seq, tasks)
+                        control.condition.notify_all()
+                    # Only the accounts selected for this batch log in now. Wait until each planned account
+                    # either entered the batch (ready/finished) or failed before taking part (unavailable).
+                    with control.condition:
+                        while not control.stop_event.is_set():
+                            self._reap_dead_workers(control, list(plan), seq)
+                            decided = [uid for uid in plan if uid in control.ready_users or uid in control.unavailable_users or control.finished_marks.get(uid) == seq]
+                            if len(decided) == len(plan):
+                                break
+                            control.condition.wait(0.2)
+                        ready_plan = [uid for uid in plan if control.finished_marks.get(uid) == seq or (uid in control.ready_users and uid not in control.unavailable_users)]
+                    if control.stop_event.is_set():
+                        break
+                    if not ready_plan:
+                        # Nobody entered the batch (for example all login attempts failed): do not consume an
+                        # interval, so the next successful batch after a manual recovery starts promptly.
+                        continue
+                    control.batch_seq = seq
                     batch_started = time.time()
                     interval_ms = random.uniform(float(self.batch_interval_range_ms[0]), float(self.batch_interval_range_ms[1]))
                     next_start = batch_started + interval_ms / 1000.0
                     self._set_next_due_for_accounts(resident_id, control, selected, next_start)
                     with control.condition:
-                        for uid, tasks in plan.items():
-                            control.assignments[uid] = (seq, tasks)
-                        control.condition.notify_all()
-                    with control.condition:
                         while not control.stop_event.is_set():
-                            pending = [uid for uid in plan if control.finished_marks.get(uid) != seq and uid not in control.unavailable_users]
+                            pending = [uid for uid in ready_plan if control.finished_marks.get(uid) != seq and uid not in control.unavailable_users]
                             if not pending:
                                 break
+                            self._reap_dead_workers(control, pending, seq)
                             control.condition.wait(0.2)
                     if control.stop_event.is_set():
                         break
                     with control.condition:
-                        control.covered_users.update(plan.keys())
+                        control.covered_users.update(uid for uid in plan if control.finished_marks.get(uid) == seq)
                     if not self._uncovered_users(control, selected):
                         final_status = "completed"
                         break
@@ -887,6 +898,43 @@ class ResidentService:
                 self.runner._threads.discard(current_thread)
 
     @staticmethod
+    def _reap_dead_workers(control: _ResidentControl, plan: list[str], seq: int) -> None:
+        """Mark planned accounts unavailable when their worker thread exited without reporting an outcome."""
+        dead: list[str] = []
+        with control.workers_lock:
+            for uid in plan:
+                if uid in control.unavailable_users or control.finished_marks.get(uid) == seq:
+                    continue
+                worker = control.workers.get(uid)
+                if worker is None or not worker.is_alive():
+                    dead.append(uid)
+        for uid in dead:
+            control.ready_users.discard(uid)
+            control.unavailable_users.add(uid)
+            control.condition.notify_all()
+
+    def _release_previous_batch_sessions(self, resident_id: str, control: _ResidentControl, selected: list[dict[str, Any]]) -> None:
+        """Log out accounts left online by the previous batch before the next batch logs in."""
+        online: list[str] = []
+        for item in selected:
+            uid = str(item["userId"])
+            if self.runner.session_for(uid) is not None:
+                online.append(uid)
+        with control.condition:
+            control.ready_users.clear()
+        for uid in online:
+            try:
+                self.runner.close_session(uid)
+            except Exception:
+                LOGGER.exception("failed to close previous batch session for %s", uid)
+            try:
+                self.store.update_resident_account(resident_id, uid, status="waiting", error=None)
+            except Exception:
+                LOGGER.exception("failed to mark released resident account %s waiting", uid)
+        with control.condition:
+            control.condition.notify_all()
+
+    @staticmethod
     def _uncovered_users(control: _ResidentControl, selected: list[dict[str, Any]]) -> list[str]:
         """Only accounts that actually took part in a finished batch count as covered."""
         with control.condition:
@@ -911,7 +959,6 @@ class ResidentService:
         """Pick up to each module's concurrency N accounts by per-module rotation for one batch."""
         with control.condition:
             unavailable = set(control.unavailable_users)
-            ready = set(control.ready_users)
             last_macros = dict(control.last_macros)
         plan: dict[str, list[dict[str, Any]]] = {}
         module_macros = getattr(control, "module_macros", {})
@@ -928,7 +975,7 @@ class ResidentService:
             while len(picked) < concurrency and scanned < len(members):
                 uid = members[(cursor + scanned) % len(members)]
                 scanned += 1
-                if uid in picked or uid in unavailable or uid not in ready:
+                if uid in picked or uid in unavailable:
                     continue
                 picked.append(uid)
             control.module_cursor[mid] = (cursor + scanned) % len(members)
@@ -1289,7 +1336,7 @@ class ResidentService:
                 return {"ok": False, "stopped": True, "sessionId": None, "attempts": attempts}
 
     def _module_account_worker(self, resident_id: str, control: _ResidentControl, item: dict[str, Any], macros: list[dict[str, Any]]) -> None:
-        """Keep one online session per account and execute tasks dispatched by the batch coordinator."""
+        """Open and log in an account only when a batch selects it; log out and release its browser session after the batch."""
         user_id = str(item["userId"])
         account = item["account"]
         layer = str(item.get("layer") or "")
@@ -1309,38 +1356,6 @@ class ResidentService:
                     self.store.mark_run_running(run_id)
                 except Exception:
                     LOGGER.exception("failed to mark resident backing run running %s", run_id)
-                login_state = self._module_login(resident_id, control, item)
-                if control.stop_event.is_set() or login_state.get("stopped"):
-                    with control.condition:
-                        control.condition.notify_all()
-                    return
-                if not login_state.get("ok"):
-                    with control.condition:
-                        control.ready_users.discard(user_id)
-                        control.unavailable_users.add(user_id)
-                        control.condition.notify_all()
-                    return
-                session_id = str(login_state["sessionId"])
-                with control.condition:
-                    next_batch = control.next_batch_start
-                try:
-                    self.store.update_resident_account(
-                        resident_id, user_id, status="active", error=None,
-                        next_due_at=_iso_at(next_batch) if next_batch is not None else None,
-                        finished_at=None,
-                    )
-                except Exception:
-                    LOGGER.exception("failed to mark resident account %s active after login", user_id)
-                # Keep the logged-in BrowserContext session online but release its page renderer and REPL child while idle.
-                try:
-                    self.runner.park_session(user_id)
-                except Exception:
-                    LOGGER.exception("failed to park resident session %s after login", user_id)
-                with control.condition:
-                    control.unavailable_users.discard(user_id)
-                    control.ready_users.add(user_id)
-                    next_batch = control.next_batch_start
-                    control.condition.notify_all()
                 while not control.stop_event.is_set():
                     while not control.stop_event.is_set() and not control.run_event.is_set():
                         control.run_event.wait(0.2)
@@ -1354,7 +1369,8 @@ class ResidentService:
                     seq, tasks = assignment
                     aborted = False
                     failed_attention = False
-                    checked_online = False
+                    login_ok = False
+                    session_id = ""
                     for task in tasks:
                         while not control.stop_event.is_set() and not control.run_event.is_set():
                             control.run_event.wait(0.2)
@@ -1372,31 +1388,37 @@ class ResidentService:
                             try:
                                 self.store.update_resident_account(resident_id, user_id, status="starting", error=None, next_due_at=None)
                             except Exception:
-                                LOGGER.exception("failed to mark resident account %s starting before relogin", user_id)
-                            relogin = self._module_login(resident_id, control, item)
-                            if control.stop_event.is_set() or relogin.get("stopped"):
+                                LOGGER.exception("failed to mark resident account %s starting before login", user_id)
+                            login_state = self._module_login(resident_id, control, item)
+                            if control.stop_event.is_set() or login_state.get("stopped"):
+                                with control.condition:
+                                    control.ready_users.discard(user_id)
+                                    control.condition.notify_all()
                                 aborted = True
                                 break
-                            if not relogin.get("ok"):
-                                failed_attention = True
-                                break
-                            session_id = str(relogin["sessionId"])
+                            if not login_state.get("ok"):
+                                with control.condition:
+                                    control.ready_users.discard(user_id)
+                                    control.unavailable_users.add(user_id)
+                                    if login_ok:
+                                        control.finished_marks[user_id] = seq
+                                    control.condition.notify_all()
+                                return
+                            session_id = str(login_state["sessionId"])
+                            login_ok = True
                             with control.condition:
                                 control.unavailable_users.discard(user_id)
                                 control.ready_users.add(user_id)
                                 next_batch = control.next_batch_start
+                                control.condition.notify_all()
                             try:
                                 self.store.update_resident_account(
                                     resident_id, user_id, status="active", error=None,
                                     next_due_at=_iso_at(next_batch) if next_batch is not None else None,
+                                    finished_at=None,
                                 )
                             except Exception:
-                                LOGGER.exception("failed to mark resident account %s active after relogin", user_id)
-                        elif not checked_online:
-                            checked_online = True
-                            if not self._ensure_resident_session_online(resident_id, control, account, user_id, run_id, session_id):
-                                failed_attention = True
-                                break
+                                LOGGER.exception("failed to mark resident account %s active after login", user_id)
                         outcome = self._run_batch_task(resident_id, control, account, user_id, layer, run_id, session_id, task, seq)
                         if outcome.get("stopped") or control.stop_event.is_set():
                             aborted = True
@@ -1404,21 +1426,17 @@ class ResidentService:
                         if outcome.get("needsAttention"):
                             failed_attention = True
                             break
-                    if not aborted and not failed_attention and not control.stop_event.is_set():
-                        try:
-                            self.runner.park_session(user_id)
-                        except Exception:
-                            LOGGER.exception("failed to park resident session %s after batch", user_id)
+                    # Keep this account logged in after its tasks finish, until the next batch starts and the
+                    # coordinator releases the previous batch's sessions before logging in the next batch.
                     with control.condition:
-                        control.finished_marks[user_id] = seq
+                        if login_ok:
+                            control.finished_marks[user_id] = seq
                         if failed_attention:
                             control.ready_users.discard(user_id)
                             control.unavailable_users.add(user_id)
                         control.condition.notify_all()
-                    if failed_attention:
+                    if failed_attention or aborted:
                         return
-                    if aborted:
-                        break
         except Exception as error:
             LOGGER.exception("resident module account worker crashed for %s", user_id)
             if not control.stop_event.is_set():
@@ -1436,32 +1454,6 @@ class ResidentService:
                     control.workers.pop(user_id, None)
             with self.runner._state_lock:
                 self.runner._threads.discard(current_thread)
-
-    def _ensure_resident_session_online(self, resident_id: str, control: _ResidentControl, account: Any, user_id: str, run_id: str, session_id: str) -> bool:
-        """Resume an idle parked session on demand and log in again when the restored page lands on the login page."""
-        login = self.runner.settings.login or {}
-        marker = str(login.get("successPathExcludes") or "")
-        try:
-            probe = self.runner.worker.call("repl.eval", {"sessionId": session_id, "code": "await browser.url()"}, timeout=self.runner.settings.worker_timeout_seconds)
-        except Exception as error:
-            LOGGER.exception("failed to resume resident session %s", user_id)
-            self._mark_needs_attention(resident_id, user_id, "会话恢复失败：" + str(error)[:300], close_session=True)
-            return False
-        if not isinstance(probe, dict) or probe.get("ok") is not True:
-            detail = str((probe or {}).get("error") if isinstance(probe, dict) else "页面不可用")[:300]
-            self._mark_needs_attention(resident_id, user_id, "会话恢复失败：" + detail, close_session=True)
-            return False
-        current_url = str(probe.get("value") or "")
-        if not marker or marker not in current_url:
-            return True
-        # The parked page landed on the login page (server-side session expired): log in again on the same session.
-        result = self._login(run_id, account, session_id, self._next_step_index(run_id), resident_id)
-        if result.get("ok") is True:
-            with self.runner._state_lock:
-                self.runner._authenticated.add(session_id)
-            return True
-        self._mark_needs_attention(resident_id, user_id, str(result.get("error") or "登录失效后重新登录失败"), close_session=True)
-        return False
 
     def _run_batch_task(self, resident_id: str, control: _ResidentControl, account: Any, user_id: str, layer: str,
                         run_id: str, session_id: str, task: dict[str, Any], batch_seq: int) -> dict[str, Any]:
@@ -1589,7 +1581,7 @@ class ResidentService:
                 "displayName": info["displayName"],
                 "role": row.get("role") or info["role"],
                 "layer": row.get("layer") or "",
-                "status": row.get("status") or "starting",
+                "status": row.get("status") or "waiting",
                 "error": row.get("error"),
                 "nextDueAt": row.get("next_due_at"),
                 "lastActivityAt": row.get("last_activity_at"),

@@ -35,7 +35,7 @@
 2. 目标/批量运行（界面隐藏，仅 API）由 `LlmPlanner` 无步数上限规划只读 REPL；`browser.action` 按服务端 `sessionId→run/step/user` 归属写 `browser_actions`，不信任通知自报身份。仅 `exportable=true`（llm_planner）且成功的非填写类动作带合法 `atom` 时，按规范化载荷 SHA-256 指纹写 `atomic_actions`。
 3. `POST /api/runs/atomic` 每账号无放回抽可执行动作并打乱，`action.run` 逐动作重放；失败留痕但继续，首错汇总 `failed`；重放仅恢复记录 `pageUrl`，不恢复前序点击/展开/筛选状态。
 4. **一次性轨迹模拟**：`POST /api/sim/runs` 只使用已授权账号，不读取画像文件；启动时按 seed 为本次参与账号随机分配 5 类画像，一次运行内固定。可按模块指定可重叠的 `userIds`，或按 `userCount` 无放回抽账号（全量需 `confirmAll`；同 seed 可复现）；`macroIds` 可限定卡片可用宏（至少 1；日常卡最多 161 个只读宏，写入卡限 166 个隔离写入宏且需 `confirmWrites:true`）。仅选中账号建 backing `runs`；`SimulationService` 用 `min(maxBrowsers,档位上限,人数)` 个线程调 `_run_logged_step` 执行模板宏（`meta.source=simulation`、`exportable=false`），不调 LLM、不写 atomic 池；节拍由档位/画像/seed 等决定；瞬时只读错误按策略重试/熔断，策略/预设落 `sim_settings`/`sim_presets`；写入不自动重试/自愈。
-5. 控制与常驻：一次性 `pause/resume/stop` 在动作边界停在途/继续/收尾释放会话（人工验证暂停需 `confirmed:true`），验证码/MFA 先标 `waiting_manual` 再全局暂停，`skip` 跳过阻塞账号。常驻按去重账号持久在线（空闲 `session.park` 留上下文/登录态、释放页面与 REPL）；每批每模块 N 个账号、间隔 30±6 分钟；同批多模块依次各 1 宏、不连续重复；轮完自动完成并关闭会话、恢复在线槽；冷登录闸门≤2、瞬态重试 1 次；瞬时失败只记当轮，认证/挑战耗尽才暂停，恢复后回轮转；与一次性互斥，暂停保留会话与倒计时，停止/关闭释放；细节见 [模块规则](module-concurrency.md)。审计合并 `/api/sim/runs` 与 `/api/resident/runs` 并支持类型筛选；`sim_*` 与 backing `runs`/`step_logs`/`browser_actions` 同步写入。
+5. 控制与常驻：一次性 `pause/resume/stop` 在动作边界停在途/继续/收尾释放会话（人工验证暂停需 `confirmed:true`），验证码/MFA 先标 `waiting_manual` 再全局暂停，`skip` 跳过阻塞账号。常驻按批按需登录（并发 N 限登录账号与执行宏；仅本批账号登录，任务完成后续在线至下批开始前退出登录）；每批每模块 N 个账号、间隔 30±6 分钟；同批多模块依次各 1 宏、不连续重复；轮完自动完成并释放会话、恢复在线槽；冷登录闸门≤2、瞬态重试1次；瞬时失败只记当轮，认证/挑战耗尽才暂停，恢复后回轮转；与一次性互斥，暂停保留会话与倒计时，停止/关闭释放；细节见 [模块规则](module-concurrency.md)。审计合并 `/api/sim/runs` 与 `/api/resident/runs` 并支持类型筛选；`sim_*` 与 backing `runs`/`step_logs`/`browser_actions` 同步写入。
 6. 标准库启动/`POST /api/standard-actions/sync`：`standard_actions.py` 严格校验 JSON，`import_standard_library` 在单事务中导入完整新 set、复核行数并切 active；旧版本仅 inactive 保留；不删除 `atomic_actions`。`GET /api/standard-actions` 只读活动版本，支持 q/nature/type/module/limit/offset、facets 与 syncError。
 
 ## 目录与职责
@@ -45,7 +45,7 @@
 | `apps/assistant/src/test_assistant/config.py` | 回环、数据目录、Worker/白名单、并发默认/显式标记、账号/登录/dwell、标准动作源路径（env 可覆盖） |
 | `apps/assistant/src/test_assistant/accounts.py` | CSV/TSV/Excel 解析、别名、去重与本地读写（密码不公开） |
 | `apps/assistant/src/test_assistant/simulation.py` | 启动时随机画像/指定账号、G0/P0/P1+P2 只读宏、写入宏目录、模板/策略/并发与暂停、快照与 JSON/CSV 报告、一次性审计聚合 |
-| `apps/assistant/src/test_assistant/resident.py` | 常驻活跃：按功能模块持久在线、30±6min 分批轮转（每模块各取 N 个账号、账号池轮完自动结束）、模块活动并发 N、冷登录闸门/重试、挑战隔离、在线槽恢复、快照与审计 |
+| `apps/assistant/src/test_assistant/resident.py` | 常驻活跃：按功能模块按批次登录、30±6min 分批轮转（每模块各取 N 个账号、轮完自动结束）、并发 N 限登录与执行宏、冷登录闸门/重试、挑战隔离、在线槽恢复、快照与审计 |
 | `apps/assistant/src/test_assistant/runner.py` | 账号/登录/会话/动态并发、目标/批量/原子轨迹、`_run_logged_step`、通知与日志归属 |
 | `apps/assistant/src/test_assistant/planner.py` / `llm.py` | 只读规划静态校验/提示/无步数预算；Gateway、本地配置与探针；忽略旧 `maxSteps` |
 | `apps/assistant/src/test_assistant/atomic_actions.py` | 可执行动作无放回抽样与公开视图 |
